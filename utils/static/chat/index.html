@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Proxy - 在线聊天测试</title>
+    <link rel="stylesheet" href="/static/chat/style.css">
+</head>
+<body>
+    <div class="header">
+        <div class="header-left">
+            <div class="logo-icon">
+                <svg width="26" height="26" viewBox="0 0 28 28" fill="none">
+                    <path d="M14 2L26 8.5V19.5L14 26L2 19.5V8.5L14 2Z" stroke="url(#lg)" stroke-width="2" fill="none"/>
+                    <path d="M14 8L20 11.5V18.5L14 22L8 18.5V11.5L14 8Z" fill="url(#lg)" opacity="0.3"/>
+                    <circle cx="14" cy="14" r="3" fill="url(#lg)"/>
+                    <defs>
+                        <linearGradient id="lg" x1="2" y1="2" x2="26" y2="26">
+                            <stop offset="0%" stop-color="#d97706"/>
+                            <stop offset="100%" stop-color="#f59e0b"/>
+                        </linearGradient>
+                    </defs>
+                </svg>
+            </div>
+            <div class="header-titles">
+                <h1>AI Proxy Service</h1>
+                <span class="header-subtitle">在线聊天测试</span>
+            </div>
+        </div>
+        <div class="header-right">
+            <div class="status"><div class="dot"></div><span>服务运行中</span></div>
+            <a href="/admin" class="nav-link">⚙️ 配置管理</a>
+            <button class="theme-toggle" onclick="toggleTheme()">
+                <span id="themeIcon"></span>
+                <span id="themeLabel"></span>
+            </button>
+        </div>
+    </div>
+
+    <div class="main">
+        <!-- Sidebar: parameters -->
+        <div class="sidebar">
+            <div class="sidebar-section">
+                <div class="section-label">模型 & 鉴权</div>
+                <div class="form-group">
+                    <label>模型</label>
+                    <select id="modelSelect" onchange="onModelChange()">
+                        <optgroup label="OpenAI 兼容">
+                            <option value="openai-low">openai-low</option>
+                            <option value="openai-medium">openai-medium</option>
+                            <option value="openai-high">openai-high</option>
+                        </optgroup>
+                        <optgroup label="Anthropic 兼容">
+                            <option value="claude-low">claude-low</option>
+                            <option value="claude-medium" selected>claude-medium</option>
+                            <option value="claude-high">claude-high</option>
+                        </optgroup>
+                        <optgroup label="图像生成">
+                            <option value="gpt-image-2">gpt-image-2</option>
+                            <!-- <option value="gpt-image-1">gpt-image-1</option> -->
+                        </optgroup>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>API Key</label>
+                    <input type="password" id="apiKey" value="zhouyu666" placeholder="API Key">
+                </div>
+            </div>
+
+            <div class="sidebar-section" id="sectionStream">
+                <div class="form-group">
+                    <div class="toggle-row">
+                        <span class="toggle-label">流式输出 (Stream)</span>
+                        <label class="toggle">
+                            <input type="checkbox" id="streamToggle" checked>
+                            <div class="toggle-track"></div>
+                            <div class="toggle-thumb"></div>
+                        </label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="sidebar-section" id="sectionSystem">
+                <div class="form-group">
+                    <textarea id="systemPrompt" placeholder="可选，输入 System Prompt…" rows="4"></textarea>
+                </div>
+            </div>
+
+            <div class="sidebar-section">
+                <button class="btn-clear" onclick="clearChat()">清空对话</button>
+            </div>
+        </div>
+
+        <!-- Chat area -->
+        <div class="chat-area">
+            <div class="messages" id="messages">
+                <div class="empty-state" id="emptyState">
+                    <div class="empty-icon">💬</div>
+                    <div class="empty-title">开始一段对话</div>
+                    <div class="empty-sub">在左侧选择模型和参数，然后在下方输入消息发送</div>
+                </div>
+            </div>
+            <!-- 图生图上传区，仅图像模型可见 -->
+            <div class="img-upload-area" id="imgUploadArea">
+                <div class="img-upload-zone" id="imgUploadZone"
+                     onclick="document.getElementById('imgFileInput').click()"
+                     ondragover="onDragOver(event)" ondragleave="onDragLeave(event)" ondrop="onDrop(event)">
+                    <span class="img-upload-hint">📎 点击或拖入参考图进行图生图（最多 16 张）</span>
+                </div>
+                <input type="file" id="imgFileInput" accept="image/*" multiple style="display:none"
+                       onchange="onFileSelect(event)">
+            </div>
+            <div class="input-bar">
+                <div class="input-wrap">
+                    <textarea id="userInput" placeholder="输入消息，Shift+Enter 换行，Enter 发送…" rows="1"
+                        onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
+                </div>
+                <button class="btn-send" id="sendBtn" onclick="sendMessage()" title="发送">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                        <path d="M14 8L2 2L5 8L2 14L14 8Z" fill="white"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast" id="toast"></div>
+
+    <script src="/static/chat/app.js"></script>
+</body>
+</html>

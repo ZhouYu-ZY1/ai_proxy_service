@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Proxy Service - 配置管理</title>
+    <link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+    <div class="header">
+        <div class="header-left">
+            <div class="header-logo">
+                <div class="logo-icon">
+                    <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+                        <path d="M14 2L26 8.5V19.5L14 26L2 19.5V8.5L14 2Z" stroke="url(#logo-grad)" stroke-width="2" fill="none"/>
+                        <path d="M14 8L20 11.5V18.5L14 22L8 18.5V11.5L14 8Z" fill="url(#logo-grad)" opacity="0.3"/>
+                        <circle cx="14" cy="14" r="3" fill="url(#logo-grad)"/>
+                        <defs>
+                            <linearGradient id="logo-grad" x1="2" y1="2" x2="26" y2="26">
+                                <stop offset="0%" stop-color="#d97706"/>
+                                <stop offset="100%" stop-color="#f59e0b"/>
+                            </linearGradient>
+                        </defs>
+                    </svg>
+                </div>
+                <div class="header-titles">
+                    <h1>AI Proxy Service</h1>
+                    <span class="header-subtitle">配置管理面板</span>
+                </div>
+            </div>
+        </div>
+        <div class="header-right">
+            <div class="status">
+                <div class="dot"></div>
+                <span>服务运行中</span>
+            </div>
+            <a href="/chat" class="nav-link">💬 在线聊天</a>
+            <button class="theme-toggle" onclick="toggleTheme()">
+                <span class="icon" id="themeIcon"></span>
+                <span class="label-text" id="themeLabel"></span>
+            </button>
+        </div>
+    </div>
+
+    <div class="tab-bar">
+        <div class="tab-bar-inner">
+            <button class="tab-item active" data-tab="provider" onclick="switchTab('provider')">服务商配置</button>
+        </div>
+    </div>
+
+    <div class="container">
+        <div class="tab-panel active" id="panel-provider">
+            <div class="section-title">当前使用的配置</div>
+            <div class="current-config" id="currentConfig">
+                <div class="current-config-grid">
+                    <div class="current-col">
+                        <div class="current-col-title">💬 消息服务商</div>
+                        <div class="current-fields">
+                            <div class="current-field">
+                                <div class="label">Provider</div>
+                                <div class="value" id="curProvider">-</div>
+                            </div>
+                            <div class="current-field">
+                                <div class="label">Base URL</div>
+                                <div class="value" id="curBaseUrl">-</div>
+                            </div>
+                            <div class="current-field">
+                                <div class="label">Active Key</div>
+                                <div class="value" id="curApiKey">-</div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="current-divider"></div>
+                    <div class="current-col">
+                        <div class="current-col-title">🖼 生图服务商</div>
+                        <div id="curImageProviders" class="current-image-providers"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="inline-tabs">
+                <button class="inline-tab active" data-tab="message" onclick="switchProviderTab('message')">💬 消息</button>
+                <button class="inline-tab" data-tab="image" onclick="switchProviderTab('image')">🖼 生图</button>
+            </div>
+
+            <div class="section-header">
+                <div class="section-title" style="margin:0">服务商列表</div>
+                <button class="btn btn-primary" onclick="showAddProviderModal()">+ 添加服务商</button>
+            </div>
+            <div class="provider-filter-bar" id="providerFilterBar"></div>
+            <div class="provider-list" id="providerList"></div>
+        </div>
+
+    </div>
+
+    <!-- 添加/编辑 Provider Modal -->
+    <div class="modal-overlay" id="providerModal">
+        <div class="modal">
+            <h2 id="providerModalTitle">添加服务商</h2>
+            <div class="form-group">
+                <label>名称</label>
+                <input type="text" id="providerName" placeholder="例如：OpenAI">
+            </div>
+            <div class="form-group">
+                <label>ID（唯一标识，英文小写）</label>
+                <input type="text" id="providerId" placeholder="例如：openai">
+            </div>
+            <div class="form-group">
+                <label>Base URL</label>
+                <input type="text" id="providerBaseUrl" placeholder="https://api.example.com">
+            </div>
+            <div class="form-group">
+                <label>描述（可选）</label>
+                <input type="text" id="providerDescription" placeholder="服务商描述信息">
+            </div>
+            <div class="form-group">
+                <label>排序等级（数字越小越靠前，支持负数）</label>
+                <input type="number" id="providerSortLevel" placeholder="0" value="0">
+            </div>
+            <div class="form-group">
+                <label>标签</label>
+                <div class="provider-tag-options">
+                    <label class="provider-tag-option"><input type="checkbox" id="providerTag-checkin" value="checkin"><span>可签到</span></label>
+                    <label class="provider-tag-option"><input type="checkbox" id="providerTag-claude" value="claude"><span>Claude</span></label>
+                    <label class="provider-tag-option"><input type="checkbox" id="providerTag-openai" value="openai"><span>OpenAI</span></label>
+                    <label class="provider-tag-option"><input type="checkbox" id="providerTag-image" value="image"><span>可生图</span></label>
+                </div>
+            </div>
+            <div class="form-group form-group-inline">
+                <label for="providerProcessSystemPrompt">处理系统提示词</label>
+                <input type="checkbox" id="providerProcessSystemPrompt">
+            </div>
+            <div class="modal-actions">
+                <button class="btn btn-outline" onclick="closeModal('providerModal')">取消</button>
+                <button class="btn btn-primary" onclick="saveProvider()">保存</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 提供商模型映射 Modal -->
+    <div class="modal-overlay" id="providerModelMapModal">
+        <div class="modal modal-lg">
+            <h2 id="providerModelMapModalTitle">模型映射配置</h2>
+            <div class="model-map-card" style="margin-bottom:0;border:1px solid var(--border-color);box-shadow:none;">
+                <div class="model-map-grid">
+                    <div class="model-map-group">
+                        <div class="model-map-group-title">⚫ OpenAI 兼容（openai-low/medium/high）</div>
+                        <div class="model-map-row">
+                            <span class="tier-label">High</span>
+                            <div class="model-combo" id="modal-combo-openai-high">
+                                <select onchange="onModalModelSelectChange(this, 'openai', 'high')"></select>
+                                <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'openai', 'high')">
+                            </div>
+                        </div>
+                        <div class="model-map-row">
+                            <span class="tier-label">Medium</span>
+                            <div class="model-combo" id="modal-combo-openai-medium">
+                                <select onchange="onModalModelSelectChange(this, 'openai', 'medium')"></select>
+                                <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'openai', 'medium')">
+                            </div>
+                        </div>
+                        <div class="model-map-row">
+                            <span class="tier-label">Low</span>
+                            <div class="model-combo" id="modal-combo-openai-low">
+                                <select onchange="onModalModelSelectChange(this, 'openai', 'low')"></select>
+                                <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'openai', 'low')">
+                            </div>
+                        </div>
+                    </div>
+                    <div class="model-map-group">
+                        <div class="model-map-group-title">🟠 Anthropic 兼容（claude-low/medium/high）</div>
+                        <div class="model-map-row">
+                            <span class="tier-label">High</span>
+                            <div class="model-combo" id="modal-combo-anthropic-high">
+                                <select onchange="onModalModelSelectChange(this, 'anthropic', 'high')"></select>
+                                <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'anthropic', 'high')">
+                            </div>
+                        </div>
+                        <div class="model-map-row">
+                            <span class="tier-label">Medium</span>
+                            <div class="model-combo" id="modal-combo-anthropic-medium">
+                                <select onchange="onModalModelSelectChange(this, 'anthropic', 'medium')"></select>
+                                <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'anthropic', 'medium')">
+                            </div>
+                        </div>
+                        <div class="model-map-row">
+                            <span class="tier-label">Low</span>
+                            <div class="model-combo" id="modal-combo-anthropic-low">
+                                <select onchange="onModalModelSelectChange(this, 'anthropic', 'low')"></select>
+                                <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'anthropic', 'low')">
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="model-map-actions">
+                    <button class="btn btn-primary" onclick="saveProviderModelMap()">✓ 保存</button>
+                    <button class="btn btn-outline" onclick="resetProviderModelMap()">↺ 重置为全局默认</button>
+                    <button class="btn btn-outline" id="fetchProviderModelsBtn" onclick="fetchProviderModels()">⬇ 获取服务商模型</button>
+                </div>
+            </div>
+            <div style="font-size:11px;color:var(--text-muted);margin-top:8px;text-align:center;">
+                如未单独配置，将使用全局默认模型映射
+            </div>
+            <div class="modal-actions">
+                <button class="btn btn-outline" onclick="closeModal('providerModelMapModal')">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 添加 Key Modal -->
+    <div class="modal-overlay" id="keyModal">
+        <div class="modal">
+            <h2>添加 API Key</h2>
+            <div class="form-group">
+                <label>API Key（每行一个，支持批量添加）</label>
+                <textarea id="newKeyValue" placeholder="sk-xxxxxxxxxxxxxxxx"></textarea>
+            </div>
+            <div class="modal-actions">
+                <button class="btn btn-outline" onclick="closeModal('keyModal')">取消</button>
+                <button class="btn btn-primary" onclick="saveKey()">添加</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 编辑备注 Modal -->
+    <div class="modal-overlay" id="remarkModal">
+        <div class="modal">
+            <h2>编辑备注</h2>
+            <div class="form-group">
+                <label>备注</label>
+                <input type="text" id="remarkValue" placeholder="输入备注信息">
+            </div>
+            <div class="modal-actions">
+                <button class="btn btn-outline" onclick="closeModal('remarkModal')">取消</button>
+                <button class="btn btn-primary" onclick="saveRemark()">保存</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast" id="toast"></div>
+
+    <script src="static/script.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+android_ai_chat/
+ai_image/
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+.idea/
+*.log
+
+.venv/
+venv/
