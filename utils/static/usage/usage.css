@@ -1,0 +1,83 @@
+/* ============================================================
+   Usage Stats
+   ============================================================ */
+
+.usage-stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+}
+
+.usage-stat-card {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 14px;
+    padding: 22px 20px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    box-shadow: var(--card-shadow);
+    transition: all var(--transition-normal);
+    position: relative;
+    overflow: hidden;
+}
+
+.usage-stat-card::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--accent-primary) 0%, var(--accent-secondary) 100%);
+}
+
+.usage-stat-card:hover {
+    transform: translateY(-1px);
+    box-shadow: var(--card-shadow-hover);
+}
+
+.usage-stat-icon {
+    width: 46px;
+    height: 46px;
+    border-radius: 12px;
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+    font-weight: 800;
+    flex-shrink: 0;
+}
+
+.usage-stat-icon-token { background: linear-gradient(135deg, #2563eb 0%, #38bdf8 100%); }
+.usage-stat-icon-count { background: linear-gradient(135deg, #0ea5e9 0%, #06b6d4 100%); }
+.usage-stat-icon-today-requests { background: linear-gradient(135deg, #6366f1 0%, #818cf8 100%); }
+.usage-stat-icon-today-tokens { background: linear-gradient(135deg, #14b8a6 0%, #2dd4bf 100%); }
+
+.usage-stat-content {
+    min-width: 0;
+}
+
+.usage-stat-label {
+    font-size: 12px;
+    color: var(--text-secondary);
+    font-weight: 600;
+    margin-bottom: 6px;
+}
+
+.usage-stat-value {
+    font-size: 26px;
+    line-height: 1.1;
+    font-weight: 800;
+    color: var(--text-primary);
+    font-family: "JetBrains Mono", "Fira Code", "SF Mono", Consolas, monospace;
+    word-break: break-all;
+}
+
+.usage-updated {
+    margin-top: 14px;
+    font-size: 12px;
+    color: var(--text-muted);
+    text-align: right;
+}

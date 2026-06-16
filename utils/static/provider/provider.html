@@ -1,0 +1,36 @@
+<div class="page-header-row">
+    <div class="page-header-left">
+        <div class="page-eyebrow">CURRENT CONFIG</div>
+        <h2 class="page-title">当前使用的配置</h2>
+    </div>
+    <button class="btn btn-primary" onclick="showAddProviderModal()">+ 添加服务商</button>
+</div>
+
+<div class="current-config" id="currentConfig">
+    <div class="current-config-grid">
+        <div class="current-col">
+            <div class="current-col-title">💬 消息服务商
+                <label class="toggle-switch" style="margin-left:12px;" title="消息并发请求">
+                    <input type="checkbox" id="msgConcurrentToggle" onchange="toggleMessageConcurrent()">
+                    <span class="toggle-slider"></span>
+                    <span class="toggle-label">并发</span>
+                </label>
+            </div>
+            <div id="curMessageProviders" class="current-image-providers"></div>
+        </div>
+        <div class="current-divider"></div>
+        <div class="current-col">
+            <div class="current-col-title">🖼 生图服务商</div>
+            <div id="curImageProviders" class="current-image-providers"></div>
+        </div>
+    </div>
+</div>
+
+<div class="list-toolbar">
+    <div class="inline-tabs">
+        <button class="inline-tab active" data-tab="message" onclick="switchProviderTab('message')">💬 消息</button>
+        <button class="inline-tab" data-tab="image" onclick="switchProviderTab('image')">🖼 生图</button>
+    </div>
+    <div class="provider-filter-bar" id="providerFilterBar"></div>
+</div>
+<div class="provider-list" id="providerList"></div>

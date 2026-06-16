@@ -1,0 +1,167 @@
+function getAppBasePath() {
+    const path = window.location.pathname || "";
+    const adminIdx = path.lastIndexOf("/admin");
+    if (adminIdx > 0) return path.slice(0, adminIdx);
+    return "";
+}
+
+function apiUrl(path) {
+    const cleanPath = path.startsWith("/") ? path : `/${path}`;
+    return `${getAppBasePath()}/api${cleanPath}`;
+}
+
+function proxyUrl(path) {
+    const cleanPath = path.startsWith("/") ? path : `/${path}`;
+    return `${getAppBasePath()}${cleanPath}`;
+}
+
+function showToast(msg, type = "success") {
+    const toast = document.getElementById("toast");
+    if (!toast) return;
+    toast.textContent = msg;
+    toast.className = "toast " + type + " show";
+    setTimeout(() => { toast.classList.remove("show"); }, 2500);
+}
+
+function toggleTheme() {
+    const html = document.documentElement;
+    const current = html.getAttribute("data-theme");
+    const next = current === "dark" ? "light" : "dark";
+    html.setAttribute("data-theme", next);
+    localStorage.setItem("theme", next);
+    updateThemeUI(next);
+}
+
+function updateThemeUI(theme) {
+    const icon = document.getElementById("themeIcon");
+    const label = document.getElementById("themeLabel");
+    if (!icon || !label) return;
+    if (theme === "dark") {
+        icon.textContent = "☀️";
+        label.textContent = "日间模式";
+    } else {
+        icon.textContent = "🌙";
+        label.textContent = "夜间模式";
+    }
+}
+
+function initTheme() {
+    const saved = localStorage.getItem("theme") || "light";
+    document.documentElement.setAttribute("data-theme", saved);
+    updateThemeUI(saved);
+}
+
+initTheme();
+const ADMIN_ROUTES = {
+    provider: { path: "/admin", title: "服务商配置", fragment: proxyUrl("/static/provider/provider.html"), style: proxyUrl("/static/provider/provider.css"), script: proxyUrl("/static/provider/provider.js"), init: "initProviderPage" },
+    usage: { path: "/admin/usage", title: "使用数据", fragment: proxyUrl("/static/usage/usage.html"), style: proxyUrl("/static/usage/usage.css"), script: proxyUrl("/static/usage/usage.js"), init: "initUsagePage" },
+    chat: { path: "/admin/chat", title: "在线聊天", fragment: proxyUrl("/static/chat/chat.html"), style: proxyUrl("/static/chat/chat.css"), script: proxyUrl("/static/chat/chat.js"), init: "initChatPage" },
+};
+
+function appPath(path) {
+    const cleanPath = path.startsWith("/") ? path : `/${path}`;
+    return `${getAppBasePath()}${cleanPath}`;
+}
+
+function getCurrentRouteName() {
+    const path = window.location.pathname.replace(/\/$/, "");
+    if (path.endsWith("/admin/usage")) return "usage";
+    if (path.endsWith("/admin/chat")) return "chat";
+    return "provider";
+}
+
+function loadRouteStyle(routeName, href) {
+    return new Promise((resolve, reject) => {
+        const existed = document.querySelector(`link[data-page-style="${routeName}"]`);
+        if (existed && existed.getAttribute("href") === href) {
+            resolve();
+            return;
+        }
+
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = href;
+        link.dataset.pageStyle = routeName;
+        link.onload = () => {
+            document.querySelectorAll("link[data-page-style]").forEach(item => {
+                if (item !== link) item.remove();
+            });
+            resolve();
+        };
+        link.onerror = () => {
+            link.remove();
+            reject(new Error(`加载样式失败：${href}`));
+        };
+        document.head.appendChild(link);
+    });
+}
+
+function loadRouteScript(routeName, src) {
+    return new Promise((resolve, reject) => {
+        const existed = document.querySelector(`script[data-page-script="${routeName}"]`);
+        if (existed) {
+            resolve();
+            return;
+        }
+        const script = document.createElement("script");
+        script.src = src;
+        script.dataset.pageScript = routeName;
+        script.onload = resolve;
+        script.onerror = () => reject(new Error(`加载脚本失败：${src}`));
+        document.body.appendChild(script);
+    });
+}
+
+async function navigateAdmin(routeName, options = {}) {
+    const route = ADMIN_ROUTES[routeName] || ADMIN_ROUTES.provider;
+    const targetPath = appPath(route.path);
+    if (!options.replace && window.location.pathname !== targetPath) {
+        window.history.pushState({ route: routeName }, "", targetPath);
+    } else if (options.replace) {
+        window.history.replaceState({ route: routeName }, "", targetPath);
+    }
+    await loadAdminRoute(routeName);
+}
+
+async function loadAdminRoute(routeName) {
+    const route = ADMIN_ROUTES[routeName] || ADMIN_ROUTES.provider;
+    const routeView = document.getElementById("routeView");
+    if (!routeView) return;
+
+    document.querySelectorAll(".sidebar-nav-item").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.route === routeName);
+    });
+    document.querySelector(".topbar-title h2").textContent = route.title;
+
+    routeView.innerHTML = `
+        <div class="route-loading" role="status" aria-live="polite">
+            <div class="route-loading-mark"></div>
+            <div class="route-loading-text">正在加载${route.title}</div>
+        </div>
+    `;
+
+    const [resp] = await Promise.all([
+        fetch(route.fragment),
+        loadRouteStyle(routeName, route.style),
+        loadRouteScript(routeName, route.script),
+    ]);
+    if (!resp.ok) throw new Error(`加载页面失败：${resp.status}`);
+
+    const html = await resp.text();
+    routeView.innerHTML = html;
+
+    const init = window[route.init];
+    if (typeof init === "function") await init();
+}
+
+window.addEventListener("popstate", () => {
+    loadAdminRoute(getCurrentRouteName()).catch(e => showToast(e.message, "error"));
+});
+
+function switchTab(tabName) {
+    navigateAdmin(tabName).catch(e => showToast(e.message, "error"));
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+    navigateAdmin(getCurrentRouteName(), { replace: true }).catch(e => showToast(e.message, "error"));
+});
