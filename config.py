@@ -10,6 +10,12 @@ UPSTREAM_MAX_KEEPALIVE_CONNECTIONS = 20
 MAX_CONCURRENT_IMAGE_REQUESTS = 2
 PROXY_API_KEY = "zhouyu666"
 
+# ==================== 消息屏蔽词 ====================
+BLOCKED_KEYWORDS = [
+    "公益服务器压力很大",
+    "当前繁忙，稍后恢复",
+]
+
 # ==================== 模型映射 ====================
 OPENAI_MODEL_MAP = {
     "openai-low": "gpt-5.3-codex",

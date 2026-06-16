@@ -1,30 +1,30 @@
 from utils.config_manager import get_provider_model_map, get_active_provider
 
 
-def prepare_openai_body(body: dict) -> tuple[dict, str]:
+def prepare_openai_body(body: dict, provider: dict = None, override_model: str = None) -> tuple[dict, str]:
     payload = {**body}
     request_model = payload.get("model")
-    provider = get_active_provider()
+    provider = provider if provider is not None else get_active_provider()
     provider_id = provider["id"] if provider else None
     model_map = get_provider_model_map(provider_id)
     openai_map = model_map.get("openai", {})
     level = request_model.replace("openai-", "") if request_model and request_model.startswith("openai-") else None
-    target_model = openai_map.get(level, request_model) if level else request_model
+    target_model = override_model or (openai_map.get(level, request_model) if level else request_model)
     if not target_model:
         raise ValueError(f"OpenAI 兼容接口不支持模型: {request_model}")
     payload["model"] = target_model
     return payload, target_model
 
 
-def prepare_anthropic_body(body: dict, process_system_prompt: bool = False) -> tuple[dict, str]:
+def prepare_anthropic_body(body: dict, process_system_prompt: bool = False, provider: dict = None, override_model: str = None) -> tuple[dict, str]:
     payload = {**body}
     request_model = payload.get("model")
-    provider = get_active_provider()
+    provider = provider if provider is not None else get_active_provider()
     provider_id = provider["id"] if provider else None
     model_map = get_provider_model_map(provider_id)
     anthropic_map = model_map.get("anthropic", {})
     level = request_model.replace("claude-", "") if request_model and request_model.startswith("claude-") else None
-    target_model = anthropic_map.get(level, request_model) if level else request_model
+    target_model = override_model or (anthropic_map.get(level, request_model) if level else request_model)
     if not target_model:
         raise ValueError(f"Anthropic 兼容接口不支持模型: {request_model}")
 

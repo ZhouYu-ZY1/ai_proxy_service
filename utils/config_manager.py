@@ -127,6 +127,32 @@ def get_active_base_url_and_key() -> tuple[str, str]:
     return base_url, api_key
 
 
+def is_message_concurrent_enabled() -> bool:
+    data = load_config_data()
+    return bool(data.get("message_concurrent_enabled", False))
+
+
+def get_active_message_provider_configs() -> list[dict]:
+    data = load_config_data()
+    configs = []
+    for slot, item in enumerate(data.get("active_message_providers") or [], start=1):
+        provider = get_provider_by_id(item.get("provider_id"), data)
+        if not provider:
+            continue
+        keys = provider.get("keys", [])
+        key_index = item.get("key_index", provider.get("active_message_key_index", provider.get("active_key_index", 0)))
+        configs.append({
+            "provider_id": provider["id"],
+            "provider": provider,
+            "base_url": provider.get("base_url", ""),
+            "api_key": _key_value(keys, key_index),
+            "model": item.get("model", ""),
+            "slot": slot,
+            "process_system_prompt": provider.get("process_system_prompt", False),
+        })
+    return configs
+
+
 def get_active_image_provider() -> dict | None:
     data = load_config_data()
     active_id = data.get("active_image_provider")

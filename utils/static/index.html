@@ -1,96 +1,84 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AI Proxy Service - 配置管理</title>
-    <link rel="stylesheet" href="static/style.css">
+    <script>
+        window.APP_BASE_PATH = (() => {
+            const path = window.location.pathname || "";
+            const adminIdx = path.lastIndexOf("/admin");
+            return adminIdx > 0 ? path.slice(0, adminIdx) : "";
+        })();
+        document.write(`<link rel="icon" href="${window.APP_BASE_PATH}/static/favicon.ico">`);
+        document.write(`<link rel="stylesheet" href="${window.APP_BASE_PATH}/static/comm/common.css">`);
+    </script>
 </head>
 <body>
-    <div class="header">
-        <div class="header-left">
-            <div class="header-logo">
-                <div class="logo-icon">
+    <div class="dashboard-shell">
+        <aside class="sidebar">
+            <div class="sidebar-brand">
+                <div class="sidebar-logo">
                     <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
                         <path d="M14 2L26 8.5V19.5L14 26L2 19.5V8.5L14 2Z" stroke="url(#logo-grad)" stroke-width="2" fill="none"/>
-                        <path d="M14 8L20 11.5V18.5L14 22L8 18.5V11.5L14 8Z" fill="url(#logo-grad)" opacity="0.3"/>
+                        <path d="M14 8L20 11.5V18.5L14 22L8 18.5V11.5L14 8Z" fill="url(#logo-grad)" opacity="0.28"/>
                         <circle cx="14" cy="14" r="3" fill="url(#logo-grad)"/>
                         <defs>
                             <linearGradient id="logo-grad" x1="2" y1="2" x2="26" y2="26">
-                                <stop offset="0%" stop-color="#d97706"/>
-                                <stop offset="100%" stop-color="#f59e0b"/>
+                                <stop offset="0%" stop-color="#2563eb"/>
+                                <stop offset="100%" stop-color="#38bdf8"/>
                             </linearGradient>
                         </defs>
                     </svg>
                 </div>
-                <div class="header-titles">
-                    <h1>AI Proxy Service</h1>
-                    <span class="header-subtitle">配置管理面板</span>
-                </div>
-            </div>
-        </div>
-        <div class="header-right">
-            <div class="status">
-                <div class="dot"></div>
-                <span>服务运行中</span>
-            </div>
-            <a href="/chat" class="nav-link">💬 在线聊天</a>
-            <button class="theme-toggle" onclick="toggleTheme()">
-                <span class="icon" id="themeIcon"></span>
-                <span class="label-text" id="themeLabel"></span>
-            </button>
-        </div>
-    </div>
-
-    <div class="tab-bar">
-        <div class="tab-bar-inner">
-            <button class="tab-item active" data-tab="provider" onclick="switchTab('provider')">服务商配置</button>
-        </div>
-    </div>
-
-    <div class="container">
-        <div class="tab-panel active" id="panel-provider">
-            <div class="section-title">当前使用的配置</div>
-            <div class="current-config" id="currentConfig">
-                <div class="current-config-grid">
-                    <div class="current-col">
-                        <div class="current-col-title">💬 消息服务商</div>
-                        <div class="current-fields">
-                            <div class="current-field">
-                                <div class="label">Provider</div>
-                                <div class="value" id="curProvider">-</div>
-                            </div>
-                            <div class="current-field">
-                                <div class="label">Base URL</div>
-                                <div class="value" id="curBaseUrl">-</div>
-                            </div>
-                            <div class="current-field">
-                                <div class="label">Active Key</div>
-                                <div class="value" id="curApiKey">-</div>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="current-divider"></div>
-                    <div class="current-col">
-                        <div class="current-col-title">🖼 生图服务商</div>
-                        <div id="curImageProviders" class="current-image-providers"></div>
-                    </div>
+                <div class="sidebar-brand-text">
+                    <h1>AI Proxy</h1>
+                    <span>Control Plane</span>
                 </div>
             </div>
 
-            <div class="inline-tabs">
-                <button class="inline-tab active" data-tab="message" onclick="switchProviderTab('message')">💬 消息</button>
-                <button class="inline-tab" data-tab="image" onclick="switchProviderTab('image')">🖼 生图</button>
-            </div>
+            <nav class="sidebar-nav" aria-label="主导航">
+                <button class="tab-item sidebar-nav-item active" data-route="provider" onclick="navigateAdmin('provider')">
+                    <span class="nav-icon">◆</span>
+                    <span>服务商配置</span>
+                </button>
+                <button class="tab-item sidebar-nav-item" data-route="usage" onclick="navigateAdmin('usage')">
+                    <span class="nav-icon">●</span>
+                    <span>使用数据</span>
+                </button>
+                <button class="tab-item sidebar-nav-item" data-route="chat" onclick="navigateAdmin('chat')">
+                    <span class="nav-icon">✦</span>
+                    <span>在线聊天</span>
+                </button>
+            </nav>
 
-            <div class="section-header">
-                <div class="section-title" style="margin:0">服务商列表</div>
-                <button class="btn btn-primary" onclick="showAddProviderModal()">+ 添加服务商</button>
+            <div class="sidebar-status-card">
+                <div class="sidebar-status-label">服务状态</div>
+                <div class="sidebar-status-value"><span class="dot"></span>运行中</div>
+                <div class="sidebar-status-meta">消息 / 生图代理已就绪</div>
             </div>
-            <div class="provider-filter-bar" id="providerFilterBar"></div>
-            <div class="provider-list" id="providerList"></div>
+        </aside>
+
+        <div class="main-shell">
+            <header class="topbar">
+                <div class="topbar-title">
+                    <div class="topbar-eyebrow">AI Proxy Service</div>
+                    <h2>配置管理面板</h2>
+                </div>
+                <div class="topbar-actions">
+                    <div class="status">
+                        <div class="dot"></div>
+                        <span>服务运行中</span>
+                    </div>
+                    <button class="theme-toggle" onclick="toggleTheme()">
+                        <span class="icon" id="themeIcon"></span>
+                        <span class="label-text" id="themeLabel"></span>
+                    </button>
+                </div>
+            </header>
+
+            <main class="container" id="routeView"></main>
         </div>
-
     </div>
 
     <!-- 添加/编辑 Provider Modal -->
@@ -238,7 +226,9 @@
     </div>
 
     <div class="toast" id="toast"></div>
-
-    <script src="static/script.js"></script>
+    <script>
+        document.write(`<script src="${window.APP_BASE_PATH}/static/comm/common.js"><\/script>`);
+    </script>
 </body>
 </html>
+

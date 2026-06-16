@@ -12,10 +12,12 @@ from fastapi.staticfiles import StaticFiles
 from config import HOST, PORT, REQUEST_TIMEOUT, OPENAI_MODEL_MAP, ANTHROPIC_MODEL_MAP
 from utils.forward import (
     close_http_client, forward_image_form, forward_image_normal, forward_normal, forward_stream, init_http_client,
+    forward_message_normal, forward_message_stream,
     verify_anthropic_auth, verify_openai_auth, IMAGE_BACKUP_DIR,
 )
-from utils.config_manager import load_config_data, save_config_data, get_model_map, get_active_provider, get_active_image_base_url_and_key, get_provider_model_map, set_provider_model_map, save_global_model_map, reset_provider_model_map, get_provider_by_id
+from utils.config_manager import load_config_data, save_config_data, get_model_map, get_active_provider, get_active_image_base_url_and_key, get_provider_model_map, set_provider_model_map, save_global_model_map, reset_provider_model_map, get_provider_by_id, get_active_message_provider_configs
 from utils.model import prepare_anthropic_body, prepare_openai_body
+from utils.usage_stats import get_usage_stats
 
 logging.basicConfig(
     level=logging.INFO,
@@ -72,10 +74,49 @@ async def list_models():
     return {"object": "list", "data": MODEL_LIST}
 
 
+def _prepare_openai_payloads(body: dict, configs: list[dict]) -> list[dict]:
+    """为每个消息槽位准备 OpenAI payload。"""
+    payloads = []
+    for cfg in configs:
+        override_model = cfg.get("model") or None
+        provider = cfg.get("provider")
+        payload, _ = prepare_openai_body(body, provider=provider, override_model=override_model)
+        payloads.append(payload)
+    return payloads
+
+
+def _prepare_anthropic_payloads(body: dict, configs: list[dict]) -> list[dict]:
+    """为每个消息槽位准备 Anthropic payload。"""
+    payloads = []
+    for cfg in configs:
+        override_model = cfg.get("model") or None
+        provider = cfg.get("provider")
+        process_system = cfg.get("process_system_prompt", False)
+        payload, _ = prepare_anthropic_body(body, process_system_prompt=process_system, provider=provider, override_model=override_model)
+        payloads.append(payload)
+    return payloads
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request, authorization: str = Header(default="")):
     verify_openai_auth(authorization)
     body = await request.json()
+    msg_configs = get_active_message_provider_configs()
+    if len(msg_configs) >= 2:
+        msg_configs = msg_configs[:3]
+        try:
+            payloads = _prepare_openai_payloads(body, msg_configs)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        is_stream = body.get("stream", False)
+        logger.info(
+            "收到 OpenAI 兼容请求（多路），请求模型 %s -> Slot1 %s / Slot2 %s / Slot3 %s，流式 %s",
+            body.get("model"), payloads[0].get("model"), payloads[1].get("model"),
+            payloads[2].get("model") if len(payloads) > 2 else "", is_stream,
+        )
+        if is_stream:
+            return await forward_message_stream(request, payloads, "/v1/chat/completions", msg_configs)
+        return await forward_message_normal(request, payloads, "/v1/chat/completions", msg_configs)
     try:
         payload, target_model = prepare_openai_body(body)
     except ValueError as exc:
@@ -91,6 +132,22 @@ async def chat_completions(request: Request, authorization: str = Header(default
 async def responses(request: Request, authorization: str = Header(default="")):
     verify_openai_auth(authorization)
     body = await request.json()
+    msg_configs = get_active_message_provider_configs()
+    if len(msg_configs) >= 2:
+        msg_configs = msg_configs[:3]
+        try:
+            payloads = _prepare_openai_payloads(body, msg_configs)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        is_stream = body.get("stream", False)
+        logger.info(
+            "收到 OpenAI Responses 请求（多路），请求模型 %s -> Slot1 %s / Slot2 %s / Slot3 %s，流式 %s",
+            body.get("model"), payloads[0].get("model"), payloads[1].get("model"),
+            payloads[2].get("model") if len(payloads) > 2 else "", is_stream,
+        )
+        if is_stream:
+            return await forward_message_stream(request, payloads, "/v1/responses", msg_configs)
+        return await forward_message_normal(request, payloads, "/v1/responses", msg_configs)
     try:
         payload, target_model = prepare_openai_body(body)
     except ValueError as exc:
@@ -106,6 +163,22 @@ async def responses(request: Request, authorization: str = Header(default="")):
 async def messages(request: Request, x_api_key: str = Header(default=""), authorization: str = Header(default="")):
     verify_anthropic_auth(x_api_key, authorization)
     body = await request.json()
+    msg_configs = get_active_message_provider_configs()
+    if len(msg_configs) >= 2:
+        msg_configs = msg_configs[:3]
+        try:
+            payloads = _prepare_anthropic_payloads(body, msg_configs)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        is_stream = body.get("stream", False)
+        logger.info(
+            "收到 Anthropic 兼容请求（多路），请求模型 %s -> Slot1 %s / Slot2 %s / Slot3 %s，流式 %s",
+            body.get("model"), payloads[0].get("model"), payloads[1].get("model"),
+            payloads[2].get("model") if len(payloads) > 2 else "", is_stream,
+        )
+        if is_stream:
+            return await forward_message_stream(request, payloads, "/v1/messages", msg_configs)
+        return await forward_message_normal(request, payloads, "/v1/messages", msg_configs)
     provider = get_active_provider()
     process_system = provider.get("process_system_prompt", False) if provider else False
     try:
@@ -151,6 +224,11 @@ async def update_config(request: Request):
     save_config_data(data)
     logger.info("配置已更新，当前激活: %s", data.get("active_provider"))
     return JSONResponse(content=load_config_data())
+
+
+@app.get("/api/usage-stats")
+async def usage_stats():
+    return JSONResponse(content=await get_usage_stats())
 
 
 @app.get("/api/model-map")
@@ -249,14 +327,17 @@ async def get_provider_models(provider: str):
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "utils", "static")
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    return FileResponse(os.path.join(STATIC_DIR, "favicon.ico"), media_type="image/x-icon")
+
+
 @app.get("/admin")
+@app.get("/admin/usage")
+@app.get("/admin/chat")
 async def admin_page():
     return FileResponse(os.path.join(STATIC_DIR, "index.html"))
 
-
-@app.get("/chat")
-async def chat_page():
-    return FileResponse(os.path.join(STATIC_DIR, "chat", "index.html"))
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
