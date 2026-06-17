@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from config import HOST, PORT, REQUEST_TIMEOUT, OPENAI_MODEL_MAP, ANTHROPIC_MODEL_MAP
+from config import HOST, PORT, REQUEST_TIMEOUT, OPENAI_MODEL_MAP, ANTHROPIC_MODEL_MAP, PROXY_API_KEY
 from utils.forward import (
     close_http_client, forward_image_form, forward_image_normal, forward_normal, forward_stream, init_http_client,
     forward_message_normal, forward_message_stream,
@@ -191,6 +191,19 @@ async def messages(request: Request, x_api_key: str = Header(default=""), author
         return await forward_stream(request, payload, "/v1/messages")
     return await forward_normal(request, payload, "/v1/messages")
 
+@app.post("/v1/messages/count_tokens")
+async def count_tokens(request: Request, x_api_key: str = Header(default=""), authorization: str = Header(default="")):
+    verify_anthropic_auth(x_api_key, authorization)
+    body = await request.json()
+    provider = get_active_provider()
+    process_system = provider.get("process_system_prompt", False) if provider else False
+    try:
+        payload, _ = prepare_anthropic_body(body, process_system_prompt=process_system)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    logger.info("收到 token 计数请求，模型 %s", body.get("model"))
+    return await forward_normal(request, payload, "/v1/messages/count_tokens")
+
 
 @app.post("/v1/images/generations")
 async def image_generations(request: Request, authorization: str = Header(default="")):
@@ -212,6 +225,15 @@ async def image_edits(request: Request, authorization: str = Header(default=""))
 
 
 # ==================== 配置管理 API ====================
+
+@app.post("/api/verify-key")
+async def verify_key(request: Request):
+    body = await request.json()
+    key = body.get("key", "")
+    if key == PROXY_API_KEY:
+        return {"success": True}
+    raise HTTPException(status_code=401, detail="Invalid API key")
+
 
 @app.get("/api/config")
 async def get_config():

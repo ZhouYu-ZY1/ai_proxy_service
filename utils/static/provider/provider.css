@@ -139,6 +139,60 @@
     font-size: 11px;
 }
 
+.retry-control {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    width: fit-content;
+    transition: border-color var(--transition-fast);
+}
+
+.retry-control:hover {
+    border-color: var(--accent-primary);
+}
+
+.retry-label {
+    font-size: 12px;
+    color: var(--text-secondary);
+    font-weight: 500;
+}
+
+.retry-input {
+    width: 48px;
+    padding: 2px 6px;
+    font-size: 13px;
+    font-weight: 600;
+    text-align: center;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background: var(--bg-secondary);
+    color: var(--accent-primary);
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+    transition: all var(--transition-fast);
+    -moz-appearance: textfield;
+}
+
+.retry-input::-webkit-outer-spin-button,
+.retry-input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+
+.retry-input:focus {
+    outline: none;
+    border-color: var(--accent-primary);
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.15);
+}
+
+.retry-unit {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
 .current-divider {
     width: 1px;
     background: var(--border-color);

@@ -15,7 +15,7 @@
     </script>
 </head>
 <body>
-    <div class="dashboard-shell">
+    <div class="dashboard-shell" id="dashboardShell" style="display:none">
         <aside class="sidebar">
             <div class="sidebar-brand">
                 <div class="sidebar-logo">
@@ -221,6 +221,22 @@
             <div class="modal-actions">
                 <button class="btn btn-outline" onclick="closeModal('remarkModal')">取消</button>
                 <button class="btn btn-primary" onclick="saveRemark()">保存</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- API Key 访问验证 -->
+    <div id="authOverlay" style="position:fixed;inset:0;z-index:9999;background:var(--modal-overlay);display:flex;align-items:center;justify-content:center;">
+        <div class="modal" style="width:360px;max-width:90vw;">
+            <h2 style="margin-bottom:4px;">访问验证</h2>
+            <p style="font-size:13px;color:var(--text-muted);margin-bottom:16px;">请输入 API Key 以访问管理面板</p>
+            <div class="form-group">
+                <input type="password" id="authKeyInput" placeholder="输入 API Key"
+                       onkeydown="if(event.key==='Enter')submitAuthKey()" autofocus>
+            </div>
+            <div id="authError" style="color:#ef4444;font-size:13px;margin-top:6px;display:none;">API Key 错误，请重试</div>
+            <div class="modal-actions" style="margin-top:16px;">
+                <button class="btn btn-primary" style="width:100%" onclick="submitAuthKey()">确认</button>
             </div>
         </div>
     </div>

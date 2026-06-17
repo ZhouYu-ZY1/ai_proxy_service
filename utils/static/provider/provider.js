@@ -215,12 +215,16 @@ function render() {
     const msgToggle = document.getElementById("msgConcurrentToggle");
     if (msgToggle) msgToggle.checked = !!configData.message_concurrent_enabled;
 
+    const autoSwitchToggle = document.getElementById("msgAutoSwitchToggle");
+    if (autoSwitchToggle) autoSwitchToggle.checked = configData.message_auto_switch_enabled !== false;
+
     msgContainer.innerHTML = msgConfigs.map((cfg, idx) => {
         const provider = configData.providers.find(p => p.id === cfg.provider_id);
         const keyIndex = cfg.key_index ?? provider?.active_message_key_index ?? provider?.active_key_index ?? 0;
         const entry = provider ? (provider.keys || [])[keyIndex] : null;
         const key = entry ? getKeyValue(entry) : "-";
         const remark = entry ? getKeyRemark(entry) : "";
+        const retryAttempts = cfg.retry_attempts ?? provider?.retry_attempts ?? 3;
         return `
             <div class="current-image-slot">
                 <div class="label">Slot ${idx + 1}</div>
@@ -228,6 +232,13 @@ function render() {
                 <div class="value muted">${provider ? provider.base_url : "点击服务商卡片中的 消息" + (idx + 1) + " 选择"}</div>
                 <div class="value muted">${provider ? maskKey(key) + (remark ? " (" + remark + ")" : "") : "-"}</div>
                 <div class="value muted">${cfg.model || "按模型映射"}</div>
+                <div class="retry-control">
+                    <span class="retry-label">重试</span>
+                    <input type="number" class="retry-input" min="1" max="10" value="${retryAttempts}"
+                           onchange="saveMessageSlotRetryAttempts(${idx + 1}, this.value)"
+                           onclick="event.stopPropagation();">
+                    <span class="retry-unit">次</span>
+                </div>
             </div>
         `;
     }).join("");
@@ -306,6 +317,17 @@ async function toggleMessageConcurrent() {
     }
 }
 
+async function toggleMessageAutoSwitch() {
+    const checked = document.getElementById("msgAutoSwitchToggle").checked;
+    configData.message_auto_switch_enabled = checked;
+    try {
+        await saveConfig(configData);
+    } catch (e) {
+        configData.message_auto_switch_enabled = !checked;
+        document.getElementById("msgAutoSwitchToggle").checked = !checked;
+    }
+}
+
 async function activateMessageProviderSlot(id, slot) {
     const provider = configData.providers.find(p => p.id === id);
     const cfg = getMessageSlotConfig(slot);
@@ -346,6 +368,13 @@ function onMessageModelCustomInput(inputEl, slot) {
 async function saveMessageSlotModel(slot, model) {
     const cfg = getMessageSlotConfig(slot);
     cfg.model = model.trim();
+    configData.active_message_providers = configData.active_message_providers.slice(0, 3);
+    await saveConfig(configData);
+}
+
+async function saveMessageSlotRetryAttempts(slot, attempts) {
+    const cfg = getMessageSlotConfig(slot);
+    cfg.retry_attempts = parseInt(attempts, 10) || 3;
     configData.active_message_providers = configData.active_message_providers.slice(0, 3);
     await saveConfig(configData);
 }

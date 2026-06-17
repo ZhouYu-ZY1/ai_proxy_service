@@ -132,6 +132,12 @@ def is_message_concurrent_enabled() -> bool:
     return bool(data.get("message_concurrent_enabled", False))
 
 
+def is_message_auto_switch_enabled() -> bool:
+    """检查是否启用消息服务商自动切换"""
+    data = load_config_data()
+    return bool(data.get("message_auto_switch_enabled", True))
+
+
 def get_active_message_provider_configs() -> list[dict]:
     data = load_config_data()
     configs = []
@@ -141,6 +147,7 @@ def get_active_message_provider_configs() -> list[dict]:
             continue
         keys = provider.get("keys", [])
         key_index = item.get("key_index", provider.get("active_message_key_index", provider.get("active_key_index", 0)))
+        retry_attempts = item.get("retry_attempts", provider.get("retry_attempts", 3))
         configs.append({
             "provider_id": provider["id"],
             "provider": provider,
@@ -149,6 +156,7 @@ def get_active_message_provider_configs() -> list[dict]:
             "model": item.get("model", ""),
             "slot": slot,
             "process_system_prompt": provider.get("process_system_prompt", False),
+            "retry_attempts": retry_attempts,
         })
     return configs
 

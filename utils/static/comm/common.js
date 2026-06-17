@@ -162,6 +162,61 @@ function switchTab(tabName) {
     navigateAdmin(tabName).catch(e => showToast(e.message, "error"));
 }
 
-document.addEventListener("DOMContentLoaded", () => {
-    navigateAdmin(getCurrentRouteName(), { replace: true }).catch(e => showToast(e.message, "error"));
+async function checkStoredAuth() {
+    const stored = localStorage.getItem("proxy_api_key");
+    if (!stored) return false;
+    try {
+        const resp = await fetch(apiUrl("/verify-key"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ key: stored }),
+        });
+        return resp.ok;
+    } catch (e) {
+        return false;
+    }
+}
+
+function hideAuthOverlay() {
+    const overlay = document.getElementById("authOverlay");
+    if (overlay) overlay.style.display = "none";
+    const shell = document.getElementById("dashboardShell");
+    if (shell) shell.style.display = "";
+}
+
+async function submitAuthKey() {
+    const input = document.getElementById("authKeyInput");
+    const errorEl = document.getElementById("authError");
+    const key = input ? input.value.trim() : "";
+    if (!key) return;
+
+    try {
+        const resp = await fetch(apiUrl("/verify-key"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ key }),
+        });
+        if (resp.ok) {
+            localStorage.setItem("proxy_api_key", key);
+            if (errorEl) errorEl.style.display = "none";
+            hideAuthOverlay();
+            navigateAdmin(getCurrentRouteName(), { replace: true }).catch(e => showToast(e.message, "error"));
+        } else {
+            if (errorEl) errorEl.style.display = "block";
+            if (input) input.value = "";
+        }
+    } catch (e) {
+        if (errorEl) {
+            errorEl.textContent = "网络错误，请重试";
+            errorEl.style.display = "block";
+        }
+    }
+}
+
+document.addEventListener("DOMContentLoaded", async () => {
+    const authed = await checkStoredAuth();
+    if (authed) {
+        hideAuthOverlay();
+        navigateAdmin(getCurrentRouteName(), { replace: true }).catch(e => showToast(e.message, "error"));
+    }
 });
