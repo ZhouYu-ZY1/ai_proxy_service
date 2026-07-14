@@ -1,9 +1,6 @@
 android_ai_chat/
 ai_image/
-data/ai_proxy.db
-data/ai_proxy.db-shm
-data/ai_proxy.db-wal
-data/*.json.*.bak
+data/
 
 __pycache__/
 *.py[cod]
