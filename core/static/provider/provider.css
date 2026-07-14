@@ -104,6 +104,18 @@
     gap: 8px;
 }
 
+.slot-group-label {
+    grid-column: 1 / -1;
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--text-muted);
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    padding: 4px 0 2px;
+    border-bottom: 1px solid var(--border-color);
+    margin-bottom: 2px;
+}
+
 .current-image-slot {
     padding: 10px 12px;
     border: 1px solid var(--border-color);
@@ -315,32 +327,26 @@
 
 .provider-card .card-header {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
-    margin-bottom: 8px;
+    gap: 12px;
+    margin-bottom: 12px;
 }
 
 .provider-card .card-header .name {
-    font-size: 14px;
+    font-size: 16px;
     font-weight: 700;
     letter-spacing: -0.02em;
+}
+
+.provider-card .card-title-block {
+    min-width: 0;
 }
 
 .provider-card .card-header .card-header-right {
     display: flex;
     align-items: center;
     gap: 8px;
-}
-
-.provider-card .card-header .sort-level {
-    font-size: 10px;
-    font-weight: 600;
-    padding: 2px 8px;
-    border-radius: 6px;
-    background: var(--bg-tertiary);
-    color: var(--text-muted);
-    font-family: "JetBrains Mono", "Fira Code", "SF Mono", Consolas, monospace;
-    border: 1px solid var(--border-color);
 }
 
 .provider-card .provider-desc {
@@ -359,6 +365,15 @@
     color: var(--badge-text);
     transition: all var(--transition-normal);
     letter-spacing: 0.02em;
+}
+
+.provider-card .card-header .badge-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    margin: 0 5px 1px 0;
+    border-radius: 50%;
+    background: currentColor;
 }
 
 .provider-card.active .card-header .badge {
@@ -532,15 +547,96 @@
 /* Card Actions Row */
 .card-actions {
     display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
+    flex-direction: column;
+    gap: 10px;
     margin-top: 14px;
     padding-top: 14px;
     border-top: 1px solid var(--border-color);
 }
 
-.card-actions .btn {
+.card-action-section {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.card-action-label {
+    width: 58px;
+    flex: 0 0 58px;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.slot-groups,
+.management-buttons {
+    display: flex;
+    align-items: center;
+    flex: 1;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+}
+
+.slot-group {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: var(--bg-tertiary);
+}
+
+.slot-group-name {
+    padding: 0 5px;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.slot-button {
+    width: 28px;
+    height: 26px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all var(--transition-fast);
+}
+
+.slot-button:hover {
+    background: var(--accent-soft);
+    color: var(--accent-primary);
+}
+
+.slot-button.active {
+    background: var(--accent-primary);
+    color: #fff;
+    box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
+}
+
+.management-buttons .btn {
     flex-shrink: 0;
+}
+
+.management-buttons .delete-provider {
+    color: #ef6468;
+}
+
+.management-buttons .delete-provider:hover {
+    color: #dc3e44;
+    background: #fff1f2;
+}
+
+@media (max-width: 560px) {
+    .card-action-section {
+        align-items: flex-start;
+    }
+
 }
 
 .key-item:hover .key-actions { opacity: 1; }
@@ -735,4 +831,12 @@
 .modal.modal-lg {
     width: 880px;
     max-width: 94vw;
+}
+
+.slot-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+    flex-wrap: wrap;
 }

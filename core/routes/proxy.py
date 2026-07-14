@@ -1,0 +1,197 @@
+import logging
+
+from fastapi import APIRouter, Header, HTTPException, Request
+
+from core.config_manager import (
+    get_active_image_base_url_and_key,
+    get_active_openai_provider_configs,
+    get_active_anthropic_provider_configs,
+    get_active_provider,
+)
+from core.forward import (
+    forward_image_form,
+    forward_image_normal,
+    forward_message_normal,
+    forward_message_stream,
+    forward_normal,
+    forward_stream,
+    verify_anthropic_auth,
+    verify_openai_auth,
+)
+from core.model import prepare_anthropic_body, prepare_openai_body
+from core.token_counter import count_input_tokens
+
+logger = logging.getLogger("ai_proxy_service")
+
+router = APIRouter()
+
+MODEL_LIST = [
+    {"id": "openai-low", "object": "model", "owned_by": "ai-proxy-service"},
+    {"id": "openai-medium", "object": "model", "owned_by": "ai-proxy-service"},
+    {"id": "openai-high", "object": "model", "owned_by": "ai-proxy-service"},
+    {"id": "claude-low", "object": "model", "owned_by": "ai-proxy-service"},
+    {"id": "claude-medium", "object": "model", "owned_by": "ai-proxy-service"},
+    {"id": "claude-high", "object": "model", "owned_by": "ai-proxy-service"},
+]
+
+
+def _prepare_openai_payloads(body: dict, configs: list[dict]) -> list[dict]:
+    payloads = []
+    for cfg in configs:
+        override_model = cfg.get("model") or None
+        provider = cfg.get("provider")
+        payload, _ = prepare_openai_body(body, provider=provider, override_model=override_model)
+        payloads.append(payload)
+    return payloads
+
+
+def _prepare_anthropic_payloads(body: dict, configs: list[dict]) -> list[dict]:
+    payloads = []
+    for cfg in configs:
+        override_model = cfg.get("model") or None
+        provider = cfg.get("provider")
+        process_system = cfg.get("process_system_prompt", False)
+        payload, _ = prepare_anthropic_body(body, process_system_prompt=process_system, provider=provider, override_model=override_model)
+        payloads.append(payload)
+    return payloads
+
+
+@router.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@router.get("/v1/models")
+async def list_models():
+    return {"object": "list", "data": MODEL_LIST}
+
+
+@router.post("/v1/chat/completions")
+async def chat_completions(request: Request, authorization: str = Header(default="")):
+    verify_openai_auth(authorization)
+    body = await request.json()
+    api_type = "openai"
+    input_tokens = count_input_tokens(body, api_type)
+    msg_configs = get_active_openai_provider_configs()
+    if len(msg_configs) >= 2:
+        msg_configs = msg_configs[:2]
+        try:
+            payloads = _prepare_openai_payloads(body, msg_configs)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        is_stream = body.get("stream", False)
+        logger.info(
+            "收到 OpenAI 兼容请求（多路），请求模型 %s -> Slot1 %s / Slot2 %s，流式 %s",
+            body.get("model"), payloads[0].get("model"), payloads[1].get("model"), is_stream,
+        )
+        if is_stream:
+            return await forward_message_stream(request, payloads, "/v1/chat/completions", msg_configs, api_type=api_type, input_tokens=input_tokens)
+        return await forward_message_normal(request, payloads, "/v1/chat/completions", msg_configs, api_type=api_type, input_tokens=input_tokens)
+    try:
+        payload, target_model = prepare_openai_body(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    is_stream = payload.get("stream", False)
+    logger.info("收到 OpenAI 兼容请求，模型 %s -> %s，流式 %s", body.get("model"), target_model, is_stream)
+    if is_stream:
+        return await forward_stream(request, payload, "/v1/chat/completions", api_type=api_type, input_tokens=input_tokens)
+    return await forward_normal(request, payload, "/v1/chat/completions", api_type=api_type, input_tokens=input_tokens)
+
+
+@router.post("/v1/responses")
+async def responses(request: Request, authorization: str = Header(default="")):
+    verify_openai_auth(authorization)
+    body = await request.json()
+    api_type = "openai"
+    input_tokens = count_input_tokens(body, api_type)
+    msg_configs = get_active_openai_provider_configs()
+    if len(msg_configs) >= 2:
+        msg_configs = msg_configs[:2]
+        try:
+            payloads = _prepare_openai_payloads(body, msg_configs)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        is_stream = body.get("stream", False)
+        logger.info(
+            "收到 OpenAI Responses 请求（多路），请求模型 %s -> Slot1 %s / Slot2 %s，流式 %s",
+            body.get("model"), payloads[0].get("model"), payloads[1].get("model"), is_stream,
+        )
+        if is_stream:
+            return await forward_message_stream(request, payloads, "/v1/responses", msg_configs, api_type=api_type, input_tokens=input_tokens)
+        return await forward_message_normal(request, payloads, "/v1/responses", msg_configs, api_type=api_type, input_tokens=input_tokens)
+    try:
+        payload, target_model = prepare_openai_body(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    is_stream = payload.get("stream", False)
+    logger.info("收到 OpenAI Responses 请求，模型 %s -> %s，流式 %s", body.get("model"), target_model, is_stream)
+    if is_stream:
+        return await forward_stream(request, payload, "/v1/responses", api_type=api_type, input_tokens=input_tokens)
+    return await forward_normal(request, payload, "/v1/responses", api_type=api_type, input_tokens=input_tokens)
+
+
+@router.post("/v1/messages")
+async def messages(request: Request, x_api_key: str = Header(default=""), authorization: str = Header(default="")):
+    verify_anthropic_auth(x_api_key, authorization)
+    body = await request.json()
+    api_type = "anthropic"
+    input_tokens = count_input_tokens(body, api_type)
+    msg_configs = get_active_anthropic_provider_configs()
+    if len(msg_configs) >= 2:
+        msg_configs = msg_configs[:2]
+        try:
+            payloads = _prepare_anthropic_payloads(body, msg_configs)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        is_stream = body.get("stream", False)
+        logger.info(
+            "收到 Anthropic 兼容请求（多路），请求模型 %s -> Slot1 %s / Slot2 %s，流式 %s",
+            body.get("model"), payloads[0].get("model"), payloads[1].get("model"), is_stream,
+        )
+        if is_stream:
+            return await forward_message_stream(request, payloads, "/v1/messages", msg_configs, api_type=api_type, input_tokens=input_tokens)
+        return await forward_message_normal(request, payloads, "/v1/messages", msg_configs, api_type=api_type, input_tokens=input_tokens)
+    provider = get_active_provider()
+    process_system = provider.get("process_system_prompt", False) if provider else False
+    try:
+        payload, target_model = prepare_anthropic_body(body, process_system_prompt=process_system)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    is_stream = payload.get("stream", False)
+    logger.info("收到 Anthropic 兼容请求，模型 %s -> %s，流式 %s", body.get("model"), target_model, is_stream)
+    if is_stream:
+        return await forward_stream(request, payload, "/v1/messages", api_type=api_type, input_tokens=input_tokens)
+    return await forward_normal(request, payload, "/v1/messages", api_type=api_type, input_tokens=input_tokens)
+
+
+@router.post("/v1/messages/count_tokens")
+async def count_tokens(request: Request, x_api_key: str = Header(default=""), authorization: str = Header(default="")):
+    verify_anthropic_auth(x_api_key, authorization)
+    body = await request.json()
+    provider = get_active_provider()
+    process_system = provider.get("process_system_prompt", False) if provider else False
+    try:
+        payload, _ = prepare_anthropic_body(body, process_system_prompt=process_system)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    logger.info("收到 token 计数请求，模型 %s", body.get("model"))
+    return await forward_normal(request, payload, "/v1/messages/count_tokens")
+
+
+@router.post("/v1/images/generations")
+async def image_generations(request: Request, authorization: str = Header(default="")):
+    verify_openai_auth(authorization)
+    body = await request.json()
+    model = body.get("model", "unknown")
+    task_id = body.get("task_id")
+    logger.info("收到图像生成请求，模型 %s, 任务ID %s", model, task_id)
+    return await forward_image_normal(request, body, "/v1/images/generations",
+                                      getter=get_active_image_base_url_and_key)
+
+
+@router.post("/v1/images/edits")
+async def image_edits(request: Request, authorization: str = Header(default="")):
+    verify_openai_auth(authorization)
+    logger.info("收到图像编辑请求")
+    return await forward_image_form(request, "/v1/images/edits",
+                                    getter=get_active_image_base_url_and_key)

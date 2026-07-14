@@ -1,0 +1,406 @@
+"""Storage boundary for application configuration and usage statistics.
+
+Only this module contains SQLite details.  A future MySQL implementation can
+provide the same methods without changing routes, forwarding, or UI code.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+DATABASE_PATH = DATA_DIR / "ai_proxy.db"
+CONFIG_JSON_PATH = DATA_DIR / "config_data.json"
+USAGE_JSON_PATH = DATA_DIR / "usage_stats.json"
+SCHEMA_VERSION = 1
+
+_LOCK = threading.RLock()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json_dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _json_load(value: str | None, default: Any) -> Any:
+    if not value:
+        return default
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return default
+
+
+@contextmanager
+def _connection() -> Iterator[sqlite3.Connection]:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(DATABASE_PATH, timeout=10, isolation_level=None)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 10000")
+        connection.execute("PRAGMA journal_mode = WAL")
+        yield connection
+    finally:
+        connection.close()
+
+
+def _create_schema(connection: sqlite3.Connection) -> None:
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS schema_metadata (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS providers (
+            id TEXT PRIMARY KEY,
+            position INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            base_url TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            active_key_index INTEGER NOT NULL DEFAULT 0,
+            active_message_key_index INTEGER,
+            sort_level INTEGER NOT NULL DEFAULT 0,
+            process_system_prompt INTEGER NOT NULL DEFAULT 0,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            model_map_json TEXT,
+            extra_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE IF NOT EXISTS provider_keys (
+            provider_id TEXT NOT NULL,
+            key_index INTEGER NOT NULL,
+            api_key TEXT NOT NULL,
+            remark TEXT NOT NULL DEFAULT '',
+            extra_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (provider_id, key_index),
+            FOREIGN KEY (provider_id) REFERENCES providers(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS active_slots (
+            slot_kind TEXT NOT NULL,
+            slot_index INTEGER NOT NULL,
+            provider_id TEXT NOT NULL DEFAULT '',
+            key_index INTEGER,
+            model TEXT NOT NULL DEFAULT '',
+            retry_attempts INTEGER,
+            timeout_seconds INTEGER,
+            extra_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (slot_kind, slot_index)
+        );
+        CREATE TABLE IF NOT EXISTS usage_summary (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            started_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            total_requests INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS usage_daily (
+            usage_date TEXT PRIMARY KEY,
+            request_count INTEGER NOT NULL DEFAULT 0,
+            token_count INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+
+
+def initialize_storage() -> None:
+    """Create the database and import legacy JSON exactly once."""
+    with _LOCK, _connection() as connection:
+        _create_schema(connection)
+        migrated = connection.execute(
+            "SELECT value FROM schema_metadata WHERE key = 'legacy_json_migrated'"
+        ).fetchone()
+        if migrated:
+            return
+
+        config_data = _read_json(CONFIG_JSON_PATH, {})
+        usage_data = _read_json(USAGE_JSON_PATH, {})
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            if config_data:
+                _save_config(connection, config_data)
+            if usage_data:
+                _save_usage_snapshot(connection, usage_data)
+            connection.execute(
+                "INSERT OR REPLACE INTO schema_metadata(key, value) VALUES (?, ?)",
+                ("schema_version", str(SCHEMA_VERSION)),
+            )
+            connection.execute(
+                "INSERT OR REPLACE INTO schema_metadata(key, value) VALUES (?, ?)",
+                ("legacy_json_migrated", _utc_now_iso()),
+            )
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+
+        _backup_legacy_json(CONFIG_JSON_PATH)
+        _backup_legacy_json(USAGE_JSON_PATH)
+
+
+def _read_json(path: Path, default: dict) -> dict:
+    if not path.exists():
+        return default
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+    return value if isinstance(value, dict) else default
+
+
+def _backup_legacy_json(path: Path) -> None:
+    if not path.exists():
+        return
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_path = path.with_name(f"{path.name}.{timestamp}.bak")
+    if not backup_path.exists():
+        shutil.copy2(path, backup_path)
+
+
+def load_config() -> dict:
+    initialize_storage()
+    with _LOCK, _connection() as connection:
+        return _load_config(connection)
+
+
+def save_config(data: dict) -> None:
+    initialize_storage()
+    with _LOCK, _connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            _save_config(connection, data)
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+
+
+def _load_config(connection: sqlite3.Connection) -> dict:
+    data = {
+        row["key"]: _json_load(row["value_json"], None)
+        for row in connection.execute("SELECT key, value_json FROM app_settings")
+    }
+    providers: list[dict] = []
+    for row in connection.execute("SELECT * FROM providers ORDER BY position, id"):
+        provider = _json_load(row["extra_json"], {})
+        absent_fields = set(provider.pop("__absent_fields__", []))
+        null_fields = set(provider.pop("__null_fields__", []))
+        provider.update({
+            "id": row["id"],
+            "name": row["name"],
+            "base_url": row["base_url"],
+            "description": row["description"],
+            "active_key_index": row["active_key_index"],
+            "sort_level": row["sort_level"],
+            "process_system_prompt": bool(row["process_system_prompt"]),
+            "tags": _json_load(row["tags_json"], []),
+        })
+        if row["active_message_key_index"] is not None:
+            provider["active_message_key_index"] = row["active_message_key_index"]
+        if row["model_map_json"]:
+            provider["model_map"] = _json_load(row["model_map_json"], {})
+        keys = []
+        for key_row in connection.execute(
+            "SELECT * FROM provider_keys WHERE provider_id = ? ORDER BY key_index", (row["id"],)
+        ):
+            key = _json_load(key_row["extra_json"], {})
+            key.update({"key": key_row["api_key"], "remark": key_row["remark"]})
+            keys.append(key)
+        provider["keys"] = keys
+        for field in absent_fields:
+            provider.pop(field, None)
+        for field in null_fields:
+            provider[field] = None
+        providers.append(provider)
+    data["providers"] = providers
+    for kind, config_key in _SLOT_CONFIG_KEYS.items():
+        slots = []
+        for row in connection.execute(
+            "SELECT * FROM active_slots WHERE slot_kind = ? ORDER BY slot_index", (kind,)
+        ):
+            slot = _json_load(row["extra_json"], {})
+            slot.update({"provider_id": row["provider_id"], "model": row["model"]})
+            if row["key_index"] is not None:
+                slot["key_index"] = row["key_index"]
+            if row["retry_attempts"] is not None:
+                slot["retry_attempts"] = row["retry_attempts"]
+            if row["timeout_seconds"] is not None:
+                slot["timeout_seconds"] = row["timeout_seconds"]
+            slots.append(slot)
+        if slots:
+            data[config_key] = slots
+    return data
+
+
+_SLOT_CONFIG_KEYS = {
+    "openai": "active_openai_providers",
+    "anthropic": "active_anthropic_providers",
+    "image": "active_image_providers",
+    "message_legacy": "active_message_providers",
+}
+
+_OPTIONAL_PROVIDER_FIELDS = {
+    "description", "active_key_index", "active_message_key_index", "sort_level",
+    "process_system_prompt", "tags", "model_map",
+}
+
+
+def _save_config(connection: sqlite3.Connection, data: dict) -> None:
+    provider_fields = {
+        "id", "name", "base_url", "description", "keys", "active_key_index",
+        "active_message_key_index", "sort_level", "process_system_prompt", "tags", "model_map",
+    }
+    slot_keys = set(_SLOT_CONFIG_KEYS.values())
+    connection.execute("DELETE FROM active_slots")
+    connection.execute("DELETE FROM provider_keys")
+    connection.execute("DELETE FROM providers")
+    connection.execute("DELETE FROM app_settings")
+
+    for position, raw_provider in enumerate(data.get("providers") or []):
+        provider = dict(raw_provider)
+        provider_id = str(provider.get("id") or "")
+        if not provider_id:
+            continue
+        connection.execute(
+            """INSERT INTO providers (
+                id, position, name, base_url, description, active_key_index,
+                active_message_key_index, sort_level, process_system_prompt,
+                tags_json, model_map_json, extra_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                provider_id, position, str(provider.get("name") or ""), str(provider.get("base_url") or ""),
+                str(provider.get("description") or ""), int(provider.get("active_key_index") or 0),
+                provider.get("active_message_key_index"), int(provider.get("sort_level") or 0),
+                int(bool(provider.get("process_system_prompt", False))), _json_dump(provider.get("tags") or []),
+                _json_dump(provider["model_map"]) if provider.get("model_map") is not None else None,
+                _json_dump({
+                    **{key: value for key, value in provider.items() if key not in provider_fields},
+                    "__absent_fields__": sorted(_OPTIONAL_PROVIDER_FIELDS - set(provider)),
+                    "__null_fields__": sorted(
+                        field for field in _OPTIONAL_PROVIDER_FIELDS if provider.get(field, object()) is None
+                    ),
+                }),
+            ),
+        )
+        for key_index, raw_key in enumerate(provider.get("keys") or []):
+            item = raw_key if isinstance(raw_key, dict) else {"key": str(raw_key)}
+            connection.execute(
+                "INSERT INTO provider_keys(provider_id, key_index, api_key, remark, extra_json) VALUES (?, ?, ?, ?, ?)",
+                (
+                    provider_id, key_index, str(item.get("key") or ""), str(item.get("remark") or ""),
+                    _json_dump({key: value for key, value in item.items() if key not in {"key", "remark"}}),
+                ),
+            )
+
+    for key, value in data.items():
+        if key in slot_keys or key == "providers":
+            continue
+        connection.execute(
+            "INSERT INTO app_settings(key, value_json) VALUES (?, ?)", (key, _json_dump(value)),
+        )
+
+    for kind, config_key in _SLOT_CONFIG_KEYS.items():
+        for slot_index, raw_slot in enumerate(data.get(config_key) or []):
+            slot = dict(raw_slot)
+            connection.execute(
+                """INSERT INTO active_slots(
+                    slot_kind, slot_index, provider_id, key_index, model,
+                    retry_attempts, timeout_seconds, extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    kind, slot_index, str(slot.get("provider_id") or ""), slot.get("key_index"),
+                    str(slot.get("model") or ""), slot.get("retry_attempts"), slot.get("timeout_seconds"),
+                    _json_dump({
+                        key: value for key, value in slot.items()
+                        if key not in {"provider_id", "key_index", "model", "retry_attempts", "timeout_seconds"}
+                    }),
+                ),
+            )
+
+
+def _save_usage_snapshot(connection: sqlite3.Connection, stats: dict) -> None:
+    connection.execute("DELETE FROM usage_daily")
+    connection.execute("DELETE FROM usage_summary")
+    connection.execute(
+        """INSERT INTO usage_summary(singleton, started_at, updated_at, total_requests, total_tokens)
+        VALUES (1, ?, ?, ?, ?)""",
+        (
+            str(stats.get("started_at") or _utc_now_iso()), str(stats.get("updated_at") or _utc_now_iso()),
+            int(stats.get("total_requests") or 0), int(stats.get("total_tokens") or 0),
+        ),
+    )
+    for date, day_stats in (stats.get("daily") or {}).items():
+        connection.execute(
+            "INSERT INTO usage_daily(usage_date, request_count, token_count) VALUES (?, ?, ?)",
+            (str(date), int(day_stats.get("requests") or 0), int(day_stats.get("tokens") or 0)),
+        )
+
+
+def record_usage(tokens: int, usage_date: str) -> None:
+    initialize_storage()
+    tokens = max(int(tokens or 0), 0)
+    now = _utc_now_iso()
+    with _LOCK, _connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = connection.execute("SELECT singleton FROM usage_summary WHERE singleton = 1").fetchone()
+            if row is None:
+                connection.execute(
+                    "INSERT INTO usage_summary(singleton, started_at, updated_at, total_requests, total_tokens) VALUES (1, ?, ?, 0, 0)",
+                    (now, now),
+                )
+            connection.execute(
+                "UPDATE usage_summary SET updated_at = ?, total_requests = total_requests + 1, total_tokens = total_tokens + ? WHERE singleton = 1",
+                (now, tokens),
+            )
+            daily_row = connection.execute(
+                "SELECT usage_date FROM usage_daily WHERE usage_date = ?", (usage_date,)
+            ).fetchone()
+            if daily_row is None:
+                connection.execute(
+                    "INSERT INTO usage_daily(usage_date, request_count, token_count) VALUES (?, 1, ?)",
+                    (usage_date, tokens),
+                )
+            else:
+                connection.execute(
+                    "UPDATE usage_daily SET request_count = request_count + 1, token_count = token_count + ? WHERE usage_date = ?",
+                    (tokens, usage_date),
+                )
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+
+
+def load_usage_stats(today: str) -> dict:
+    initialize_storage()
+    with _LOCK, _connection() as connection:
+        summary = connection.execute("SELECT * FROM usage_summary WHERE singleton = 1").fetchone()
+        if summary is None:
+            now = _utc_now_iso()
+            return {"started_at": now, "updated_at": now, "total_requests": 0, "total_tokens": 0, "daily": {}, "today_requests": 0, "today_tokens": 0}
+        daily_rows = connection.execute("SELECT * FROM usage_daily ORDER BY usage_date").fetchall()
+        daily = {
+            row["usage_date"]: {"requests": row["request_count"], "tokens": row["token_count"]}
+            for row in daily_rows
+        }
+        today_stats = daily.get(today, {"requests": 0, "tokens": 0})
+        return {
+            "started_at": summary["started_at"], "updated_at": summary["updated_at"],
+            "total_requests": summary["total_requests"], "total_tokens": summary["total_tokens"],
+            "daily": daily, "today_requests": today_stats["requests"], "today_tokens": today_stats["tokens"],
+        }

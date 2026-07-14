@@ -1,0 +1,223 @@
+import asyncio
+import json
+import logging
+from typing import TYPE_CHECKING
+from urllib.parse import urljoin
+
+import httpx
+from fastapi import Request
+
+if TYPE_CHECKING:
+    from fastapi.responses import StreamingResponse
+
+from core.config import (
+    MAX_CONCURRENT_IMAGE_REQUESTS,
+    UPSTREAM_CONNECT_TIMEOUT,
+    UPSTREAM_MAX_CONNECTIONS,
+    UPSTREAM_MAX_KEEPALIVE_CONNECTIONS,
+    UPSTREAM_POOL_TIMEOUT,
+)
+from core.token_counter import count_output_tokens
+from core.usage_stats import record_usage
+
+logger = logging.getLogger("ai_proxy_service")
+
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/125.0.0.0 Safari/537.36"
+)
+RETRY_ATTEMPTS = 3
+
+http_client: httpx.AsyncClient
+image_semaphore = asyncio.Semaphore(MAX_CONCURRENT_IMAGE_REQUESTS)
+
+
+def _max_attempts_for_status(status_code: int) -> int:
+    if status_code >= 400:
+        return RETRY_ATTEMPTS
+    return 1
+
+
+def _should_retry_status(status_code: int, attempt: int) -> bool:
+    return attempt < _max_attempts_for_status(status_code)
+
+
+def _should_retry_exception(attempt: int) -> bool:
+    return attempt < RETRY_ATTEMPTS
+
+
+def _retry_delay_seconds(attempt: int) -> float:
+    return min(0.5 * attempt, 2.0)
+
+
+def get_http_client() -> httpx.AsyncClient:
+    return http_client
+
+
+def init_http_client(timeout: int):
+    global http_client
+    http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(
+            timeout,
+            connect=UPSTREAM_CONNECT_TIMEOUT,
+            pool=UPSTREAM_POOL_TIMEOUT,
+        ),
+        limits=httpx.Limits(
+            max_connections=UPSTREAM_MAX_CONNECTIONS,
+            max_keepalive_connections=UPSTREAM_MAX_KEEPALIVE_CONNECTIONS,
+        ),
+    )
+
+
+async def close_http_client():
+    global http_client
+    await http_client.aclose()
+
+
+def _mask_key(key: str) -> str:
+    if not key or len(key) < 12:
+        return "***"
+    return key[:6] + "****" + key[-5:]
+
+
+def _build_target_url(base_url: str, path: str) -> str:
+    return urljoin(base_url.rstrip("/") + "/", path.lstrip("/"))
+
+
+def _build_forward_headers(request: Request, api_key: str, is_stream: bool = False) -> dict:
+    headers = dict(request.headers)
+    headers_to_remove = ["host", "connection", "content-length", "transfer-encoding"]
+    for key in headers_to_remove:
+        headers.pop(key, None)
+    auth_headers_to_remove = ["authorization", "x-api-key"]
+    for key in auth_headers_to_remove:
+        headers.pop(key, None)
+    if api_key:
+        headers["authorization"] = f"Bearer {api_key}"
+        headers["x-api-key"] = api_key
+    return headers
+
+
+def _json_bytes(data: dict) -> bytes:
+    return json.dumps(data, ensure_ascii=False).encode("utf-8")
+
+
+def _extract_sse_text(line: str) -> str:
+    """从 SSE data: 行中提取可计入输出 token 的文本。"""
+    line = line.strip()
+    if not line.startswith("data:"):
+        return ""
+    data_text = line.removeprefix("data:").strip()
+    if not data_text or data_text == "[DONE]":
+        return ""
+    try:
+        data = json.loads(data_text)
+    except json.JSONDecodeError:
+        return ""
+
+    parts = []
+    for choice in data.get("choices") or []:
+        delta = choice.get("delta") or {}
+        content = delta.get("content")
+        if content:
+            parts.append(str(content))
+        tool_calls = delta.get("tool_calls") or []
+        for tool_call in tool_calls:
+            if not isinstance(tool_call, dict):
+                continue
+            function = tool_call.get("function") or {}
+            name = function.get("name")
+            arguments = function.get("arguments")
+            if name:
+                parts.append(str(name))
+            if arguments:
+                parts.append(str(arguments))
+
+    if data.get("type") == "content_block_delta":
+        delta = data.get("delta") or {}
+        text = delta.get("text")
+        if text:
+            parts.append(str(text))
+        partial_json = delta.get("partial_json")
+        if partial_json:
+            parts.append(str(partial_json))
+
+    # OpenAI Responses API streams text as response.output_text.delta events.
+    if data.get("type") == "response.output_text.delta":
+        delta = data.get("delta")
+        if delta:
+            parts.append(str(delta))
+
+    return "".join(parts)
+
+
+def stream_generator(
+    upstream_cm: httpx.AsyncClient.stream,
+    response: httpx.Response,
+    upstream_status: int,
+    *,
+    api_type: str = "openai",
+    input_tokens: int = 0,
+) -> "StreamingResponse":
+    """Create a StreamingResponse that proxies SSE chunks and records usage."""
+    from fastapi.responses import StreamingResponse
+
+    async def _generate():
+        chunk_count = 0
+        output_text = ""
+        text_buffer = ""
+        try:
+            prefetched = getattr(response, "_prefetched_chunks", None) or []
+            for chunk in prefetched:
+                yield chunk
+                chunk_count += 1
+                text_buffer += chunk.decode("utf-8", errors="ignore")
+                lines = text_buffer.splitlines(keepends=True)
+                if lines and not lines[-1].endswith(("\n", "\r")):
+                    text_buffer = lines.pop()
+                else:
+                    text_buffer = ""
+                for line in lines:
+                    output_text += _extract_sse_text(line)
+
+            stream_iter = getattr(response, "_stream_iter", None)
+            if stream_iter is None:
+                stream_iter = response.aiter_bytes()
+            async for chunk in stream_iter:
+                yield chunk
+                chunk_count += 1
+                text_buffer += chunk.decode("utf-8", errors="ignore")
+                lines = text_buffer.splitlines(keepends=True)
+                if lines and not lines[-1].endswith(("\n", "\r")):
+                    text_buffer = lines.pop()
+                else:
+                    text_buffer = ""
+                for line in lines:
+                    output_text += _extract_sse_text(line)
+
+            if text_buffer:
+                output_text += _extract_sse_text(text_buffer)
+            output_tokens = count_output_tokens(output_text, api_type)
+            total_tokens = input_tokens + output_tokens
+            await record_usage(total_tokens)
+            logger.info("流式传输完成，分片数=%d input=%d output=%d total=%d", chunk_count, input_tokens, output_tokens, total_tokens)
+        except asyncio.CancelledError:
+            logger.info("流式传输客户端断开，分片数=%d", chunk_count)
+            raise
+        except httpx.RemoteProtocolError as exc:
+            logger.warning("流式传输中断，已完成%d个分片：%s", chunk_count, exc)
+        except httpx.ReadError as exc:
+            logger.warning("流式传输读取错误，已完成%d个分片：%s", chunk_count, exc)
+        except Exception as exc:
+            logger.exception("流式传输转发失败，已完成%d个分片：%s", chunk_count, exc)
+            raise
+        finally:
+            await upstream_cm.__aexit__(None, None, None)
+
+    return StreamingResponse(
+        _generate(),
+        status_code=upstream_status,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+    )

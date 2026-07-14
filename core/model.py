@@ -1,4 +1,4 @@
-from utils.config_manager import get_provider_model_map, get_active_provider
+from core.config_manager import get_provider_model_map, get_active_provider
 
 
 def prepare_openai_body(body: dict, provider: dict = None, override_model: str = None) -> tuple[dict, str]:

@@ -1,0 +1,528 @@
+import asyncio
+import logging
+from dataclasses import dataclass
+
+import httpx
+from fastapi import HTTPException, Request
+from fastapi.responses import Response
+
+from core.config import BLOCKED_KEYWORDS, REQUEST_TIMEOUT
+from core.config_manager import is_message_auto_switch_enabled, is_message_concurrent_enabled
+from core.forward.http_client import (
+    RETRY_ATTEMPTS,
+    _build_forward_headers,
+    _build_target_url,
+    _json_bytes,
+    _mask_key,
+    _retry_delay_seconds,
+    get_http_client,
+    stream_generator,
+)
+from core.token_counter import count_tokens_from_response
+from core.usage_stats import record_usage
+
+logger = logging.getLogger("ai_proxy_service")
+
+
+# ---------------------------------------------------------------------------
+# Result dataclasses
+# ---------------------------------------------------------------------------
+
+@dataclass
+class NormalResult:
+    response: httpx.Response
+    blocked: bool
+    slot: int
+    provider_id: str
+    base_url: str
+    model: str
+
+
+@dataclass
+class StreamResult:
+    upstream_cm: httpx.AsyncClient.stream | None
+    response: httpx.Response | None
+    status: int
+    slot: int
+    provider_id: str
+    base_url: str
+    model: str
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _contains_blocked_keyword(text: str) -> str | None:
+    for kw in BLOCKED_KEYWORDS:
+        if kw and kw in text:
+            return kw
+    return None
+
+
+def _log_selected_provider(mode: str, stream: bool, config: dict, payload: dict):
+    logger.info(
+        "最终返回消息服务商：模式=%s，流式=%s，Slot=%s，服务商=%s，Base URL=%s，模型=%s",
+        mode, stream, config.get("slot"), config.get("provider_id"),
+        config.get("base_url"), payload.get("model"),
+    )
+
+
+def _slot_timeout(config: dict) -> httpx.Timeout:
+    """Return the per-message-slot timeout used for one upstream attempt."""
+    return httpx.Timeout(config.get("timeout_seconds", REQUEST_TIMEOUT))
+
+
+# ---------------------------------------------------------------------------
+# Single-request retry pipeline
+# ---------------------------------------------------------------------------
+
+async def _message_single_normal(
+    request: Request, payload: dict, path: str, config: dict,
+) -> NormalResult:
+    base_url = config["base_url"]
+    api_key = config["api_key"]
+    target_url = _build_target_url(base_url, path)
+    headers = _build_forward_headers(request, api_key)
+    retry_attempts = config.get("retry_attempts", RETRY_ATTEMPTS)
+    timeout = _slot_timeout(config)
+    logger.info(
+        "消息转发至 %s，密钥 %s slot=%s 重试=%d 超时=%ss",
+        base_url, _mask_key(api_key), config.get("slot"), retry_attempts,
+        config.get("timeout_seconds", REQUEST_TIMEOUT),
+    )
+
+    last_response = None
+    for attempt in range(1, retry_attempts + 1):
+        try:
+            response = await get_http_client().post(
+                target_url, content=_json_bytes(payload), headers=headers, timeout=timeout,
+            )
+        except httpx.PoolTimeout as exc:
+            if attempt < retry_attempts:
+                logger.warning(
+                    "消息 slot %s 连接池超时，重试 %d/%d：%s",
+                    config.get("slot"), attempt, retry_attempts, exc,
+                )
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise HTTPException(status_code=503, detail="Upstream connection pool is busy") from exc
+        except httpx.TimeoutException as exc:
+            if attempt < retry_attempts:
+                logger.warning(
+                    "消息 slot %s 超时，重试 %d/%d：%s",
+                    config.get("slot"), attempt, retry_attempts, exc,
+                )
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise HTTPException(status_code=504, detail=f"Upstream timeout: {exc}") from exc
+        except httpx.RequestError as exc:
+            if attempt < retry_attempts:
+                logger.warning(
+                    "消息 slot %s 请求失败，重试 %d/%d：%s",
+                    config.get("slot"), attempt, retry_attempts, exc,
+                )
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise HTTPException(status_code=502, detail=f"Upstream request failed: {exc}") from exc
+
+        last_response = response
+        max_attempts = retry_attempts if response.status_code >= 400 else 1
+        if response.status_code >= 400 and attempt < max_attempts:
+            logger.warning(
+                "消息 slot %s 错误 %s，重试 %d/%d 响应体=%s",
+                config.get("slot"), response.status_code, attempt,
+                max_attempts, response.text[:500],
+            )
+            await asyncio.sleep(_retry_delay_seconds(attempt))
+            continue
+
+        if response.status_code < 400:
+            blocked = _contains_blocked_keyword(response.text[:2000])
+            if blocked:
+                logger.warning(
+                    "消息 slot %s 响应命中屏蔽词「%s」，重试 %d/%d",
+                    config.get("slot"), blocked, attempt, retry_attempts,
+                )
+                if attempt < retry_attempts:
+                    await asyncio.sleep(_retry_delay_seconds(attempt))
+                    continue
+                return NormalResult(
+                    response=response, blocked=True,
+                    slot=config.get("slot", 0), provider_id=config.get("provider_id", ""),
+                    base_url=base_url, model=payload.get("model", ""),
+                )
+        break
+
+    return NormalResult(
+        response=last_response, blocked=False,
+        slot=config.get("slot", 0), provider_id=config.get("provider_id", ""),
+        base_url=base_url, model=payload.get("model", ""),
+    )
+
+
+async def _message_single_normal_result(request, payload, path, config):
+    """Wrapper that catches exceptions into a (None, exc, ...) tuple for strategy use."""
+    try:
+        result = await _message_single_normal(request, payload, path, config)
+        if result.response.status_code < 400 and not result.blocked:
+            return result, None
+        return None, result.response
+    except (HTTPException, Exception) as exc:
+        return None, exc
+
+
+async def _message_single_stream_open(
+    request: Request, payload: dict, path: str, config: dict,
+) -> StreamResult:
+    base_url = config["base_url"]
+    api_key = config["api_key"]
+    target_url = _build_target_url(base_url, path)
+    headers = _build_forward_headers(request, api_key, is_stream=True)
+    retry_attempts = config.get("retry_attempts", RETRY_ATTEMPTS)
+    timeout = _slot_timeout(config)
+    logger.info(
+        "消息流式转发至 %s，密钥 %s slot=%s 重试=%d 超时=%ss",
+        base_url, _mask_key(api_key), config.get("slot"), retry_attempts,
+        config.get("timeout_seconds", REQUEST_TIMEOUT),
+    )
+
+    default = StreamResult(None, None, 0, config.get("slot", 0), config.get("provider_id", ""), base_url, payload.get("model", ""))
+    last_error_response = None
+
+    for attempt in range(1, retry_attempts + 1):
+        upstream_cm = None
+        try:
+            upstream_cm = get_http_client().stream(
+                "POST", target_url, content=_json_bytes(payload), headers=headers, timeout=timeout,
+            )
+            response = await upstream_cm.__aenter__()
+        except httpx.PoolTimeout as exc:
+            if attempt < retry_attempts:
+                logger.warning(
+                    "消息流式 slot %s 连接池超时，重试 %d/%d：%s",
+                    config.get("slot"), attempt, retry_attempts, exc,
+                )
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise HTTPException(status_code=503, detail="Upstream connection pool is busy") from exc
+        except httpx.TimeoutException as exc:
+            if attempt < retry_attempts:
+                logger.warning(
+                    "消息流式 slot %s 超时，重试 %d/%d：%s",
+                    config.get("slot"), attempt, retry_attempts, exc,
+                )
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise HTTPException(status_code=504, detail=f"Upstream timeout: {exc}") from exc
+        except httpx.RequestError as exc:
+            if attempt < retry_attempts:
+                logger.warning(
+                    "消息流式 slot %s 请求失败，重试 %d/%d：%s",
+                    config.get("slot"), attempt, retry_attempts, exc,
+                )
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise HTTPException(status_code=502, detail=f"Upstream request failed: {exc}") from exc
+
+        upstream_status = response.status_code
+        if upstream_status >= 400:
+            try:
+                error_body = await response.aread()
+            finally:
+                await upstream_cm.__aexit__(None, None, None)
+            error_text = error_body.decode("utf-8", errors="replace")
+            logger.warning(
+                "消息流式 slot %s 错误 %s 响应体=%s",
+                config.get("slot"), upstream_status, error_text[:500],
+            )
+            last_error_response = Response(
+                content=error_body, status_code=upstream_status,
+                media_type="application/json",
+            )
+            max_attempts = retry_attempts if upstream_status >= 400 else 1
+            if attempt < max_attempts:
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            return StreamResult(None, None, upstream_status, config.get("slot", 0), config.get("provider_id", ""), base_url, payload.get("model", ""))
+
+        first_chunks = []
+        first_text = ""
+        stream_iter = response.aiter_bytes()
+        try:
+            async for chunk in stream_iter:
+                first_chunks.append(chunk)
+                first_text += chunk.decode("utf-8", errors="ignore")
+                if len(first_text) >= 10:
+                    break
+        except httpx.TimeoutException as exc:
+            await upstream_cm.__aexit__(None, None, None)
+            if attempt < retry_attempts:
+                logger.warning(
+                    "消息流式 slot %s 首段超时，重试 %d/%d：%s",
+                    config.get("slot"), attempt, retry_attempts, exc,
+                )
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise HTTPException(status_code=504, detail=f"Upstream timeout: {exc}") from exc
+        except httpx.RequestError as exc:
+            await upstream_cm.__aexit__(None, None, None)
+            if attempt < retry_attempts:
+                logger.warning(
+                    "消息流式 slot %s 首段读取失败，重试 %d/%d：%s",
+                    config.get("slot"), attempt, retry_attempts, exc,
+                )
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise HTTPException(status_code=502, detail=f"Upstream request failed: {exc}") from exc
+
+        blocked_kw = _contains_blocked_keyword(first_text)
+        if blocked_kw:
+            logger.warning(
+                "消息流式 slot %s 首段命中屏蔽词「%s」，重试 %d/%d",
+                config.get("slot"), blocked_kw, attempt, retry_attempts,
+            )
+            await upstream_cm.__aexit__(None, None, None)
+            if attempt < retry_attempts:
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            last_error_response = Response(
+                content='{"error":{"status":503,"message":"响应命中屏蔽词"}}'.encode("utf-8"),
+                status_code=503, media_type="application/json",
+            )
+            return StreamResult(None, None, 503, config.get("slot", 0), config.get("provider_id", ""), base_url, payload.get("model", ""))
+
+        response._prefetched_chunks = first_chunks
+        response._stream_iter = stream_iter
+        return StreamResult(upstream_cm, response, upstream_status, config.get("slot", 0), config.get("provider_id", ""), base_url, payload.get("model", ""))
+
+    return default
+
+
+# ---------------------------------------------------------------------------
+# Strategy: concurrent race
+# ---------------------------------------------------------------------------
+
+async def _strategy_concurrent_normal(request, payloads, path, configs):
+    """Race first 2 slots, fallback to slot 3 if auto_switch enabled."""
+    race_count = min(2, len(configs))
+    tasks = [
+        asyncio.create_task(_message_single_normal_result(request, payloads[i], path, configs[i]))
+        for i in range(race_count)
+    ]
+    winner = None
+    errors = []
+    try:
+        for coro in asyncio.as_completed(tasks):
+            result, err = await coro
+            if result is not None:
+                winner = result
+                break
+            errors.append(err)
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        for t in tasks:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    auto_switch = is_message_auto_switch_enabled()
+    if winner is None and auto_switch and len(configs) > 2:
+        logger.warning("消息 Slot1/Slot2 并发均失败，切换到 Slot3 备用")
+        try:
+            result = await _message_single_normal(request, payloads[2], path, configs[2])
+            if result.response.status_code < 400 and not result.blocked:
+                winner = result
+            else:
+                errors.append(result.response)
+        except HTTPException as exc:
+            errors.append(exc)
+
+    if winner is not None:
+        _log_selected_provider(
+            "并发备用" if winner.slot == 3 else "并发抢跑", False,
+            {"slot": winner.slot, "provider_id": winner.provider_id, "base_url": winner.base_url},
+            {"model": winner.model},
+        )
+        return winner.response
+    last = errors[-1] if errors else HTTPException(status_code=502, detail="All message providers failed")
+    if isinstance(last, HTTPException):
+        raise last
+    if hasattr(last, "status_code") and hasattr(last, "content"):
+        return Response(
+            content=last.content, status_code=last.status_code,
+            media_type=getattr(last, "headers", {}).get("content-type", "application/json"),
+        )
+    raise HTTPException(status_code=502, detail=f"All message providers failed: {last}")
+
+
+async def _strategy_sequential_normal(request, payloads, path, configs):
+    """Try each slot in order, switch on failure if auto_switch enabled."""
+    auto_switch = is_message_auto_switch_enabled()
+    for i, config in enumerate(configs):
+        try:
+            result = await _message_single_normal(request, payloads[i], path, config)
+        except HTTPException:
+            if auto_switch and i < len(configs) - 1:
+                logger.warning("消息 slot %s 失败，切换至备用", config.get("slot"))
+                continue
+            raise
+        if result.response.status_code < 400 and not result.blocked:
+            _log_selected_provider("顺序主备", False, config, payloads[i])
+            return result.response
+        if auto_switch and i < len(configs) - 1:
+            logger.warning("消息 slot %s 返回 %s，切换至备用", config.get("slot"), result.response.status_code)
+            continue
+        return Response(
+            content=result.response.content, status_code=result.response.status_code,
+            media_type=result.response.headers.get("content-type", "application/json"),
+        )
+    raise HTTPException(status_code=502, detail="All message providers failed")
+
+
+# ---------------------------------------------------------------------------
+# Strategy: concurrent race (stream)
+# ---------------------------------------------------------------------------
+
+async def _strategy_concurrent_stream(request, payloads, path, configs, *, api_type: str = "openai", input_tokens: int = 0):
+    race_count = min(2, len(configs))
+    tasks = [
+        asyncio.create_task(_message_single_stream_open(request, payloads[i], path, configs[i]))
+        for i in range(race_count)
+    ]
+    winner_cm = None
+    winner_resp = None
+    winner_status = 0
+    winner_config = None
+    winner_payload = None
+    errors = []
+    to_close = []
+    try:
+        for coro in asyncio.as_completed(tasks):
+            sr = await coro
+            if sr.upstream_cm is not None and winner_cm is None:
+                winner_cm = sr.upstream_cm
+                winner_resp = sr.response
+                winner_status = sr.status
+                winner_config = {"slot": sr.slot, "provider_id": sr.provider_id, "base_url": sr.base_url}
+                winner_payload = {"model": sr.model}
+            elif sr.upstream_cm is not None:
+                to_close.append(sr.upstream_cm)
+            else:
+                errors.append(Response(status_code=sr.status, content=b"", media_type="application/json") if sr.status else HTTPException(status_code=502, detail="Stream open failed"))
+            if winner_cm is not None:
+                break
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        for t in tasks:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+        for cm in to_close:
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+
+    auto_switch = is_message_auto_switch_enabled()
+    if winner_cm is None and auto_switch and len(configs) > 2:
+        logger.warning("消息流式 Slot1/Slot2 并发均失败，切换到 Slot3 备用")
+        sr = await _message_single_stream_open(request, payloads[2], path, configs[2])
+        if sr.upstream_cm is not None:
+            winner_cm = sr.upstream_cm
+            winner_resp = sr.response
+            winner_status = sr.status
+            winner_config = {"slot": sr.slot, "provider_id": sr.provider_id, "base_url": sr.base_url}
+            winner_payload = {"model": sr.model}
+        else:
+            errors.append(Response(status_code=sr.status, content=b"", media_type="application/json") if sr.status else HTTPException(status_code=502, detail="Stream backup failed"))
+
+    if winner_cm is not None:
+        _log_selected_provider(
+            "并发备用" if winner_config and winner_config.get("slot") == 3 else "并发抢跑",
+            True, winner_config, winner_payload,
+        )
+        return stream_generator(winner_cm, winner_resp, winner_status, api_type=api_type, input_tokens=input_tokens)
+
+    last = errors[-1] if errors else HTTPException(status_code=502, detail="All message providers failed")
+    if isinstance(last, Response):
+        return last
+    if isinstance(last, HTTPException):
+        raise last
+    raise HTTPException(status_code=502, detail=f"All message providers failed: {last}")
+
+
+# ---------------------------------------------------------------------------
+# Strategy: sequential (stream)
+# ---------------------------------------------------------------------------
+
+async def _strategy_sequential_stream(request, payloads, path, configs, *, api_type: str = "openai", input_tokens: int = 0):
+    auto_switch = is_message_auto_switch_enabled()
+    for i, config in enumerate(configs):
+        try:
+            sr = await _message_single_stream_open(request, payloads[i], path, config)
+        except HTTPException:
+            if auto_switch and i < len(configs) - 1:
+                logger.warning("消息流式 slot %s 失败，切换至备用", config.get("slot"))
+                continue
+            raise
+        if sr.upstream_cm is not None:
+            _log_selected_provider("顺序主备", True, config, payloads[i])
+            return stream_generator(sr.upstream_cm, sr.response, sr.status, api_type=api_type, input_tokens=input_tokens)
+        if auto_switch and i < len(configs) - 1:
+            logger.warning("消息流式 slot %s 返回 %s，切换至备用", config.get("slot"), sr.status)
+            continue
+        return Response(status_code=sr.status, content=b'{"error":{"message":"Stream open failed"}}', media_type="application/json")
+    raise HTTPException(status_code=502, detail="All message providers failed")
+
+
+# ---------------------------------------------------------------------------
+# Public entry points
+# ---------------------------------------------------------------------------
+
+async def _record_normal_usage(response, *, api_type: str = "openai", input_tokens: int = 0):
+    if "application/json" in response.headers.get("content-type", ""):
+        output_tokens = count_tokens_from_response(response.text, api_type)
+        await record_usage(input_tokens + output_tokens)
+
+
+async def forward_message_normal(request: Request, payloads: list[dict], path: str, configs: list[dict], *, api_type: str = "openai", input_tokens: int = 0):
+    concurrent = is_message_concurrent_enabled()
+    if len(configs) >= 2:
+        configs = configs[:3]
+        if concurrent:
+            response = await _strategy_concurrent_normal(request, payloads, path, configs)
+        else:
+            response = await _strategy_sequential_normal(request, payloads, path, configs)
+        await _record_normal_usage(response, api_type=api_type, input_tokens=input_tokens)
+        return Response(
+            content=response.content, status_code=response.status_code,
+            media_type=response.headers.get("content-type", "application/json"),
+        )
+
+    result = await _message_single_normal(request, payloads[0], path, configs[0])
+    await _record_normal_usage(result.response, api_type=api_type, input_tokens=input_tokens)
+    return Response(
+        content=result.response.content, status_code=result.response.status_code,
+        media_type=result.response.headers.get("content-type", "application/json"),
+    )
+
+
+async def forward_message_stream(request: Request, payloads: list[dict], path: str, configs: list[dict], *, api_type: str = "openai", input_tokens: int = 0):
+    concurrent = is_message_concurrent_enabled()
+    if len(configs) >= 2:
+        configs = configs[:3]
+        if concurrent:
+            return await _strategy_concurrent_stream(request, payloads, path, configs, api_type=api_type, input_tokens=input_tokens)
+        return await _strategy_sequential_stream(request, payloads, path, configs, api_type=api_type, input_tokens=input_tokens)
+
+    sr = await _message_single_stream_open(request, payloads[0], path, configs[0])
+    if sr.upstream_cm is not None:
+        return stream_generator(sr.upstream_cm, sr.response, sr.status, api_type=api_type, input_tokens=input_tokens)
+    return Response(status_code=sr.status, content=b'{"error":{"message":"Stream open failed"}}', media_type="application/json")

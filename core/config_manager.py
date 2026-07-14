@@ -1,33 +1,15 @@
-import json
-import os
-import tempfile
-import threading
+from core.config import REQUEST_TIMEOUT
+from core.storage import CONFIG_JSON_PATH, load_config, save_config
 
-CONFIG_DATA_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "config_data.json"
-)
-_CONFIG_LOCK = threading.RLock()
+CONFIG_DATA_PATH = str(CONFIG_JSON_PATH)
 
 
 def load_config_data() -> dict:
-    with _CONFIG_LOCK:
-        with open(CONFIG_DATA_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
+    return load_config()
 
 
 def save_config_data(data: dict):
-    config_dir = os.path.dirname(CONFIG_DATA_PATH)
-    with _CONFIG_LOCK:
-        fd, tmp_path = tempfile.mkstemp(prefix=".config_data.", suffix=".tmp", dir=config_dir)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, CONFIG_DATA_PATH)
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+    save_config(data)
 
 
 def get_model_map(data: dict = None) -> dict:
@@ -41,7 +23,7 @@ def get_model_map(data: dict = None) -> dict:
 
 
 def get_provider_model_map(provider_id: str = None) -> dict:
-    from config import OPENAI_MODEL_MAP, ANTHROPIC_MODEL_MAP
+    from core.config import OPENAI_MODEL_MAP, ANTHROPIC_MODEL_MAP
 
     default = {
         "openai": {
@@ -133,21 +115,24 @@ def is_message_concurrent_enabled() -> bool:
 
 
 def is_message_auto_switch_enabled() -> bool:
-    """检查是否启用消息服务商自动切换"""
     data = load_config_data()
     return bool(data.get("message_auto_switch_enabled", True))
 
 
-def get_active_message_provider_configs() -> list[dict]:
-    data = load_config_data()
+def _build_provider_configs(items: list, data: dict) -> list[dict]:
     configs = []
-    for slot, item in enumerate(data.get("active_message_providers") or [], start=1):
+    for slot, item in enumerate(items or [], start=1):
         provider = get_provider_by_id(item.get("provider_id"), data)
         if not provider:
             continue
         keys = provider.get("keys", [])
         key_index = item.get("key_index", provider.get("active_message_key_index", provider.get("active_key_index", 0)))
         retry_attempts = item.get("retry_attempts", provider.get("retry_attempts", 3))
+        timeout_seconds = item.get("timeout_seconds", REQUEST_TIMEOUT)
+        try:
+            timeout_seconds = max(1, min(int(timeout_seconds), 3600))
+        except (TypeError, ValueError):
+            timeout_seconds = REQUEST_TIMEOUT
         configs.append({
             "provider_id": provider["id"],
             "provider": provider,
@@ -157,8 +142,28 @@ def get_active_message_provider_configs() -> list[dict]:
             "slot": slot,
             "process_system_prompt": provider.get("process_system_prompt", False),
             "retry_attempts": retry_attempts,
+            "timeout_seconds": timeout_seconds,
         })
     return configs
+
+
+def get_active_openai_provider_configs() -> list[dict]:
+    data = load_config_data()
+    items = data.get("active_openai_providers") or data.get("active_message_providers") or []
+    return _build_provider_configs(items, data)
+
+
+def get_active_anthropic_provider_configs() -> list[dict]:
+    data = load_config_data()
+    items = data.get("active_anthropic_providers") or data.get("active_message_providers") or []
+    return _build_provider_configs(items, data)
+
+
+def get_active_message_provider_configs() -> list[dict]:
+    """已废弃，保留向后兼容。新代码请用 get_active_openai_provider_configs / get_active_anthropic_provider_configs。"""
+    data = load_config_data()
+    items = (data.get("active_openai_providers") or data.get("active_message_providers") or [])
+    return _build_provider_configs(items, data)
 
 
 def get_active_image_provider() -> dict | None:
@@ -216,4 +221,3 @@ def get_active_image_base_url_and_key() -> tuple[str, str]:
         return "", ""
     config = configs[0]
     return config["base_url"], config["api_key"]
-

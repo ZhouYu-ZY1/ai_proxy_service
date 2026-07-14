@@ -1,4 +1,4 @@
-﻿let configData = null;
+let configData = null;
 let editingProviderId = null;
 let addingKeyProviderId = null;
 let editingRemarkProviderId = null;
@@ -210,38 +210,55 @@ function render() {
     const imageContainer = document.getElementById("curImageProviders");
     if (!msgContainer || !imageContainer) return;
 
-    // 消息服务商 Slot 展示
-    const msgConfigs = getActiveMessageConfigs();
     const msgToggle = document.getElementById("msgConcurrentToggle");
     if (msgToggle) msgToggle.checked = !!configData.message_concurrent_enabled;
 
     const autoSwitchToggle = document.getElementById("msgAutoSwitchToggle");
     if (autoSwitchToggle) autoSwitchToggle.checked = configData.message_auto_switch_enabled !== false;
 
-    msgContainer.innerHTML = msgConfigs.map((cfg, idx) => {
-        const provider = configData.providers.find(p => p.id === cfg.provider_id);
-        const keyIndex = cfg.key_index ?? provider?.active_message_key_index ?? provider?.active_key_index ?? 0;
-        const entry = provider ? (provider.keys || [])[keyIndex] : null;
-        const key = entry ? getKeyValue(entry) : "-";
-        const remark = entry ? getKeyRemark(entry) : "";
-        const retryAttempts = cfg.retry_attempts ?? provider?.retry_attempts ?? 3;
-        return `
-            <div class="current-image-slot">
-                <div class="label">Slot ${idx + 1}</div>
-                <div class="value">${provider ? provider.name : "未选择"}</div>
-                <div class="value muted">${provider ? provider.base_url : "点击服务商卡片中的 消息" + (idx + 1) + " 选择"}</div>
-                <div class="value muted">${provider ? maskKey(key) + (remark ? " (" + remark + ")" : "") : "-"}</div>
-                <div class="value muted">${cfg.model || "按模型映射"}</div>
-                <div class="retry-control">
-                    <span class="retry-label">重试</span>
-                    <input type="number" class="retry-input" min="1" max="10" value="${retryAttempts}"
-                           onchange="saveMessageSlotRetryAttempts(${idx + 1}, this.value)"
-                           onclick="event.stopPropagation();">
-                    <span class="retry-unit">次</span>
+    function renderSlots(configs, retryFn, timeoutFn) {
+        return configs.map((cfg, idx) => {
+            const provider = configData.providers.find(p => p.id === cfg.provider_id);
+            const keyIndex = cfg.key_index ?? provider?.active_message_key_index ?? provider?.active_key_index ?? 0;
+            const entry = provider ? (provider.keys || [])[keyIndex] : null;
+            const key = entry ? getKeyValue(entry) : "-";
+            const remark = entry ? getKeyRemark(entry) : "";
+            const retryAttempts = cfg.retry_attempts ?? provider?.retry_attempts ?? 3;
+            const timeoutSeconds = cfg.timeout_seconds ?? 300;
+            return `
+                <div class="current-image-slot">
+                    <div class="label">Slot ${idx + 1}</div>
+                    <div class="value">${provider ? provider.name : "未选择"}</div>
+                    <div class="value muted">${provider ? provider.base_url : "-"}</div>
+                    <div class="value muted">${provider ? maskKey(key) + (remark ? " (" + remark + ")" : "") : "-"}</div>
+                    <div class="value muted">${cfg.model || "按模型映射"}</div>
+                    <div class="slot-controls">
+                        <div class="retry-control">
+                            <span class="retry-label">重试</span>
+                            <input type="number" class="retry-input" min="1" max="10" value="${retryAttempts}"
+                                   onchange="${retryFn}(${idx + 1}, this.value)"
+                                   onclick="event.stopPropagation();">
+                            <span class="retry-unit">次</span>
+                        </div>
+                        <div class="retry-control">
+                            <span class="retry-label">超时</span>
+                            <input type="number" class="retry-input" min="1" max="3600" value="${timeoutSeconds}"
+                                   onchange="${timeoutFn}(${idx + 1}, this.value)"
+                                   onclick="event.stopPropagation();">
+                            <span class="retry-unit">秒</span>
+                        </div>
+                    </div>
                 </div>
-            </div>
-        `;
-    }).join("");
+            `;
+        }).join("");
+    }
+
+    msgContainer.innerHTML = `
+        <div class="slot-group-label">OpenAI</div>
+        ${renderSlots(getActiveOpenaiConfigs(), "saveOpenaiSlotRetryAttempts", "saveOpenaiSlotTimeout")}
+        <div class="slot-group-label">Anthropic</div>
+        ${renderSlots(getActiveAnthropicConfigs(), "saveAnthropicSlotRetryAttempts", "saveAnthropicSlotTimeout")}
+    `;
 
     const imageConfigs = getActiveImageConfigs();
     imageContainer.innerHTML = imageConfigs.map((cfg, idx) => {
@@ -281,29 +298,58 @@ function getImageSlotConfig(slot) {
     return configData.active_image_providers[slot - 1];
 }
 
-// ==================== 消息 Slot helpers ====================
+// ==================== 消息 Slot helpers (OpenAI) ====================
 
-function getActiveMessageConfigs() {
+function getActiveOpenaiConfigs() {
     let configs = [];
-    if (Array.isArray(configData.active_message_providers) && configData.active_message_providers.length > 0) {
-        configs = configData.active_message_providers.slice(0, 3);
+    if (Array.isArray(configData.active_openai_providers) && configData.active_openai_providers.length > 0) {
+        configs = configData.active_openai_providers.slice(0, 2);
+    } else if (Array.isArray(configData.active_message_providers) && configData.active_message_providers.length > 0) {
+        configs = configData.active_message_providers.slice(0, 2);
     } else if (configData.active_provider) {
         configs = [{ provider_id: configData.active_provider, model: "" }];
     }
-    while (configs.length < 3) {
+    while (configs.length < 2) {
         configs.push({ provider_id: "", model: "" });
     }
     return configs;
 }
 
-function getMessageSlotConfig(slot) {
-    if (!Array.isArray(configData.active_message_providers)) {
-        configData.active_message_providers = getActiveMessageConfigs();
+function getOpenaiSlotConfig(slot) {
+    if (!Array.isArray(configData.active_openai_providers)) {
+        configData.active_openai_providers = getActiveOpenaiConfigs();
     }
-    while (configData.active_message_providers.length < slot) {
-        configData.active_message_providers.push({ provider_id: "", model: "" });
+    while (configData.active_openai_providers.length < slot) {
+        configData.active_openai_providers.push({ provider_id: "", model: "" });
     }
-    return configData.active_message_providers[slot - 1];
+    return configData.active_openai_providers[slot - 1];
+}
+
+// ==================== 消息 Slot helpers (Anthropic) ====================
+
+function getActiveAnthropicConfigs() {
+    let configs = [];
+    if (Array.isArray(configData.active_anthropic_providers) && configData.active_anthropic_providers.length > 0) {
+        configs = configData.active_anthropic_providers.slice(0, 2);
+    } else if (Array.isArray(configData.active_message_providers) && configData.active_message_providers.length > 0) {
+        configs = configData.active_message_providers.slice(0, 2);
+    } else if (configData.active_provider) {
+        configs = [{ provider_id: configData.active_provider, model: "" }];
+    }
+    while (configs.length < 2) {
+        configs.push({ provider_id: "", model: "" });
+    }
+    return configs;
+}
+
+function getAnthropicSlotConfig(slot) {
+    if (!Array.isArray(configData.active_anthropic_providers)) {
+        configData.active_anthropic_providers = getActiveAnthropicConfigs();
+    }
+    while (configData.active_anthropic_providers.length < slot) {
+        configData.active_anthropic_providers.push({ provider_id: "", model: "" });
+    }
+    return configData.active_anthropic_providers[slot - 1];
 }
 
 async function toggleMessageConcurrent() {
@@ -328,54 +374,115 @@ async function toggleMessageAutoSwitch() {
     }
 }
 
-async function activateMessageProviderSlot(id, slot) {
+async function activateOpenaiProviderSlot(id, slot) {
     const provider = configData.providers.find(p => p.id === id);
-    const cfg = getMessageSlotConfig(slot);
-    cfg.provider_id = id;
-    cfg.key_index = provider?.active_message_key_index ?? provider?.active_key_index ?? 0;
-    if (!cfg.model) cfg.model = "";
-    configData.active_provider = getActiveMessageConfigs()[0]?.provider_id || id;
-    configData.active_message_providers = configData.active_message_providers.slice(0, 3);
+    if (!Array.isArray(configData.active_openai_providers)) {
+        configData.active_openai_providers = getActiveOpenaiConfigs();
+    }
+    while (configData.active_openai_providers.length < 2) {
+        configData.active_openai_providers.push({ provider_id: "", model: "" });
+    }
+    const configs = configData.active_openai_providers;
+    const targetIdx = slot - 1;
+    const currentIdx = configs.findIndex(c => c.provider_id === id);
+
+    if (currentIdx >= 0 && currentIdx !== targetIdx) {
+        // 已在其他 slot，与目标 slot 互换
+        const tmp = { ...configs[targetIdx] };
+        configs[targetIdx] = { ...configs[currentIdx] };
+        configs[currentIdx] = tmp;
+    } else if (currentIdx < 0) {
+        // 不在任何 slot，直接赋值到目标 slot
+        configs[targetIdx] = {
+            provider_id: id,
+            key_index: provider?.active_message_key_index ?? provider?.active_key_index ?? 0,
+            model: configs[targetIdx].model || "",
+            retry_attempts: configs[targetIdx].retry_attempts,
+            timeout_seconds: configs[targetIdx].timeout_seconds,
+        };
+    }
+    // currentIdx === targetIdx：已是该 slot，无需操作
+
+    configData.active_openai_providers = configs.slice(0, 2);
+    configData.active_provider = configData.active_openai_providers[0]?.provider_id || id;
     await saveConfig(configData);
 }
 
-async function selectMessageKey(providerId, keyIndex, slot) {
-    const cfg = getMessageSlotConfig(slot);
+async function activateAnthropicProviderSlot(id, slot) {
+    const provider = configData.providers.find(p => p.id === id);
+    if (!Array.isArray(configData.active_anthropic_providers)) {
+        configData.active_anthropic_providers = getActiveAnthropicConfigs();
+    }
+    while (configData.active_anthropic_providers.length < 2) {
+        configData.active_anthropic_providers.push({ provider_id: "", model: "" });
+    }
+    const configs = configData.active_anthropic_providers;
+    const targetIdx = slot - 1;
+    const currentIdx = configs.findIndex(c => c.provider_id === id);
+
+    if (currentIdx >= 0 && currentIdx !== targetIdx) {
+        // 已在其他 slot，与目标 slot 互换
+        const tmp = { ...configs[targetIdx] };
+        configs[targetIdx] = { ...configs[currentIdx] };
+        configs[currentIdx] = tmp;
+    } else if (currentIdx < 0) {
+        // 不在任何 slot，直接赋值到目标 slot
+        configs[targetIdx] = {
+            provider_id: id,
+            key_index: provider?.active_message_key_index ?? provider?.active_key_index ?? 0,
+            model: configs[targetIdx].model || "",
+            retry_attempts: configs[targetIdx].retry_attempts,
+            timeout_seconds: configs[targetIdx].timeout_seconds,
+        };
+    }
+
+    configData.active_anthropic_providers = configs.slice(0, 2);
+    await saveConfig(configData);
+}
+
+async function selectOpenaiKey(providerId, keyIndex, slot) {
+    const cfg = getOpenaiSlotConfig(slot);
     if (cfg.provider_id === providerId) {
         cfg.key_index = keyIndex;
-        configData.active_message_providers = configData.active_message_providers.slice(0, 3);
+        configData.active_openai_providers = configData.active_openai_providers.slice(0, 2);
         await saveConfig(configData);
     }
 }
 
-function onMessageModelSelectChange(selectEl, slot) {
-    const wrapper = selectEl.closest(".image-slot-model");
-    const input = wrapper.querySelector("input");
-    if (selectEl.value === "__custom__") {
-        input.classList.add("show");
-        input.focus();
-        return;
+async function selectAnthropicKey(providerId, keyIndex, slot) {
+    const cfg = getAnthropicSlotConfig(slot);
+    if (cfg.provider_id === providerId) {
+        cfg.key_index = keyIndex;
+        configData.active_anthropic_providers = configData.active_anthropic_providers.slice(0, 2);
+        await saveConfig(configData);
     }
-    input.classList.remove("show");
-    input.value = "";
-    saveMessageSlotModel(slot, selectEl.value);
 }
 
-function onMessageModelCustomInput(inputEl, slot) {
-    saveMessageSlotModel(slot, inputEl.value);
-}
-
-async function saveMessageSlotModel(slot, model) {
-    const cfg = getMessageSlotConfig(slot);
-    cfg.model = model.trim();
-    configData.active_message_providers = configData.active_message_providers.slice(0, 3);
+async function saveOpenaiSlotRetryAttempts(slot, attempts) {
+    const cfg = getOpenaiSlotConfig(slot);
+    cfg.retry_attempts = parseInt(attempts, 10) || 3;
+    configData.active_openai_providers = configData.active_openai_providers.slice(0, 2);
     await saveConfig(configData);
 }
 
-async function saveMessageSlotRetryAttempts(slot, attempts) {
-    const cfg = getMessageSlotConfig(slot);
+async function saveOpenaiSlotTimeout(slot, timeoutSeconds) {
+    const cfg = getOpenaiSlotConfig(slot);
+    cfg.timeout_seconds = Math.min(3600, Math.max(1, parseInt(timeoutSeconds, 10) || 300));
+    configData.active_openai_providers = configData.active_openai_providers.slice(0, 2);
+    await saveConfig(configData);
+}
+
+async function saveAnthropicSlotRetryAttempts(slot, attempts) {
+    const cfg = getAnthropicSlotConfig(slot);
     cfg.retry_attempts = parseInt(attempts, 10) || 3;
-    configData.active_message_providers = configData.active_message_providers.slice(0, 3);
+    configData.active_anthropic_providers = configData.active_anthropic_providers.slice(0, 2);
+    await saveConfig(configData);
+}
+
+async function saveAnthropicSlotTimeout(slot, timeoutSeconds) {
+    const cfg = getAnthropicSlotConfig(slot);
+    cfg.timeout_seconds = Math.min(3600, Math.max(1, parseInt(timeoutSeconds, 10) || 300));
+    configData.active_anthropic_providers = configData.active_anthropic_providers.slice(0, 2);
     await saveConfig(configData);
 }
 
@@ -552,12 +659,12 @@ function renderProviderCards() {
     renderProviderFilterBar();
     const imageConfigs = getActiveImageConfigs();
     const activeImageIds = imageConfigs.map(cfg => cfg.provider_id).filter(Boolean);
-    const msgConfigs = getActiveMessageConfigs();
-    const activeMsgIds = msgConfigs.map(cfg => cfg.provider_id).filter(Boolean);
-    const hasDualMessage = msgConfigs.length >= 2;
-    const activeId = currentProviderTab === 'message'
-        ? (hasDualMessage ? activeMsgIds[0] : configData.active_provider)
-        : activeImageIds[0];
+    const openaiConfigs = getActiveOpenaiConfigs();
+    const activeOpenaiIds = openaiConfigs.map(cfg => cfg.provider_id).filter(Boolean);
+    const anthropicConfigs = getActiveAnthropicConfigs();
+    const activeAnthropicIds = anthropicConfigs.map(cfg => cfg.provider_id).filter(Boolean);
+
+    const activeId = currentProviderTab === 'image' ? activeImageIds[0] : activeOpenaiIds[0];
 
     const list = document.getElementById("providerList");
     list.innerHTML = "";
@@ -573,14 +680,18 @@ function renderProviderCards() {
                     return slotA - slotB;
                 }
             }
-            if (currentProviderTab === 'message' && hasDualMessage) {
-                const slotA = activeMsgIds.indexOf(a.id);
-                const slotB = activeMsgIds.indexOf(b.id);
-                if (slotA >= 0 || slotB >= 0) {
-                    if (slotA < 0) return 1;
-                    if (slotB < 0) return -1;
-                    return slotA - slotB;
-                }
+            if (currentProviderTab === 'message') {
+                // 排序键：OPEN-1=0, OPEN-2=1, CLAUDE-1=2, CLAUDE-2=3, 未激活=4
+                const msgRank = (id) => {
+                    const oi = activeOpenaiIds.indexOf(id);
+                    if (oi >= 0) return oi; // 0 or 1
+                    const ai = activeAnthropicIds.indexOf(id);
+                    if (ai >= 0) return 2 + ai; // 2 or 3
+                    return 4;
+                };
+                const rankA = msgRank(a.id);
+                const rankB = msgRank(b.id);
+                if (rankA < 4 || rankB < 4) return rankA - rankB;
             }
             if (a.id === activeId) return -1;
             if (b.id === activeId) return 1;
@@ -591,9 +702,12 @@ function renderProviderCards() {
         return;
     }
     sorted.forEach(provider => {
+        const isActiveOpenai = activeOpenaiIds.includes(provider.id);
+        const isActiveAnthropic = activeAnthropicIds.includes(provider.id);
+        const isActiveImage = activeImageIds.includes(provider.id);
         const isActive = currentProviderTab === 'message'
-            ? (hasDualMessage ? activeMsgIds.includes(provider.id) : provider.id === activeId)
-            : activeImageIds.includes(provider.id);
+            ? (isActiveOpenai || isActiveAnthropic)
+            : isActiveImage;
         const card = document.createElement("div");
         card.className = "provider-card" + (isActive ? " active" : "");
 
@@ -601,16 +715,16 @@ function renderProviderCards() {
         (provider.keys || []).forEach((entry, idx) => {
             let activeKeyIndex, keyClick;
             if (currentProviderTab === 'message') {
-                if (hasDualMessage) {
-                    const msgSlots = msgConfigs
-                        .map((cfg, slotIndex) => ({ cfg, slot: slotIndex + 1 }))
-                        .filter(item => item.cfg.provider_id === provider.id);
-                    activeKeyIndex = msgSlots[0]?.cfg.key_index ?? provider.active_message_key_index ?? provider.active_key_index ?? 0;
-                    keyClick = msgSlots.map(item => `selectMessageKey('${provider.id}', ${idx}, ${item.slot})`).join(";");
-                } else {
-                    activeKeyIndex = provider.active_message_key_index ?? provider.active_key_index ?? 0;
-                    keyClick = `selectKey('${provider.id}', ${idx})`;
-                }
+                const openaiSlots = openaiConfigs
+                    .map((cfg, slotIndex) => ({ cfg, slot: slotIndex + 1 }))
+                    .filter(item => item.cfg.provider_id === provider.id);
+                const anthropicSlots = anthropicConfigs
+                    .map((cfg, slotIndex) => ({ cfg, slot: slotIndex + 1 }))
+                    .filter(item => item.cfg.provider_id === provider.id);
+                activeKeyIndex = openaiSlots[0]?.cfg.key_index ?? anthropicSlots[0]?.cfg.key_index ?? provider.active_message_key_index ?? provider.active_key_index ?? 0;
+                const openaiClicks = openaiSlots.map(item => `selectOpenaiKey('${provider.id}', ${idx}, ${item.slot})`);
+                const anthropicClicks = anthropicSlots.map(item => `selectAnthropicKey('${provider.id}', ${idx}, ${item.slot})`);
+                keyClick = [...openaiClicks, ...anthropicClicks].join(";") || `selectKey('${provider.id}', ${idx})`;
             } else {
                 const imageSlots = imageConfigs
                     .map((cfg, slotIndex) => ({ cfg, slot: slotIndex + 1 }))
@@ -645,61 +759,51 @@ function renderProviderCards() {
                 return tag ? `<span class="provider-tag">${tag.label}</span>` : "";
             }).join("");
 
-        let activateBtn;
+        let slotAssignmentHtml;
         if (currentProviderTab === 'message') {
-            if (hasDualMessage) {
-                activateBtn = `
-                    <button class="btn btn-primary" onclick="event.stopPropagation(); activateMessageProviderSlot('${provider.id}', 1)">💬 消息1</button>
-                    <button class="btn btn-primary" onclick="event.stopPropagation(); activateMessageProviderSlot('${provider.id}', 2)">💬 消息2</button>
-                    <button class="btn btn-primary" onclick="event.stopPropagation(); activateMessageProviderSlot('${provider.id}', 3)">💬 消息3</button>
-                `;
-            } else {
-                activateBtn = !isActive ? `<button class="btn btn-primary" onclick="event.stopPropagation(); activateProvider('${provider.id}')">✓ 设为当前</button>` : "";
-            }
+            slotAssignmentHtml = `
+                <div class="card-action-section slot-assignment">
+                    <span class="card-action-label">分配 Slot</span>
+                    <div class="slot-groups">
+                        <div class="slot-group">
+                            <span class="slot-group-name">OpenAI</span>
+                            <button class="slot-button ${activeOpenaiIds.indexOf(provider.id) === 0 ? "active" : ""}" onclick="event.stopPropagation(); activateOpenaiProviderSlot('${provider.id}', 1)">1</button>
+                            <button class="slot-button ${activeOpenaiIds.indexOf(provider.id) === 1 ? "active" : ""}" onclick="event.stopPropagation(); activateOpenaiProviderSlot('${provider.id}', 2)">2</button>
+                        </div>
+                        <div class="slot-group">
+                            <span class="slot-group-name">Claude</span>
+                            <button class="slot-button ${activeAnthropicIds.indexOf(provider.id) === 0 ? "active" : ""}" onclick="event.stopPropagation(); activateAnthropicProviderSlot('${provider.id}', 1)">1</button>
+                            <button class="slot-button ${activeAnthropicIds.indexOf(provider.id) === 1 ? "active" : ""}" onclick="event.stopPropagation(); activateAnthropicProviderSlot('${provider.id}', 2)">2</button>
+                        </div>
+                    </div>
+                </div>
+            `;
         } else {
-            activateBtn = `
-                <button class="btn btn-primary" onclick="event.stopPropagation(); activateImageProviderSlot('${provider.id}', 1)">🖼 生图1</button>
-                <button class="btn btn-primary" onclick="event.stopPropagation(); activateImageProviderSlot('${provider.id}', 2)">🖼 生图2</button>
+            slotAssignmentHtml = `
+                <div class="card-action-section slot-assignment">
+                    <span class="card-action-label">分配 Slot</span>
+                    <div class="slot-groups">
+                        <div class="slot-group">
+                            <span class="slot-group-name">生图</span>
+                            <button class="slot-button ${activeImageIds.indexOf(provider.id) === 0 ? "active" : ""}" onclick="event.stopPropagation(); activateImageProviderSlot('${provider.id}', 1)">1</button>
+                            <button class="slot-button ${activeImageIds.indexOf(provider.id) === 1 ? "active" : ""}" onclick="event.stopPropagation(); activateImageProviderSlot('${provider.id}', 2)">2</button>
+                        </div>
+                    </div>
+                </div>
             `;
         }
 
         let badgeText;
         if (currentProviderTab === 'message') {
-            if (hasDualMessage && activeMsgIds.includes(provider.id)) {
-                badgeText = `● 消息${activeMsgIds.indexOf(provider.id) + 1}`;
-            } else if (!hasDualMessage && isActive) {
-                badgeText = "● 消息中";
-            } else {
-                badgeText = "○ 未激活";
-            }
+            const badges = [];
+            if (isActiveOpenai) badges.push(`OPEN-${activeOpenaiIds.indexOf(provider.id) + 1}`);
+            if (isActiveAnthropic) badges.push(`CLAUDE-${activeAnthropicIds.indexOf(provider.id) + 1}`);
+            badgeText = badges.length > 0 ? `<span class="badge-dot"></span>${badges.join(" · ")}` : "未激活";
         } else {
-            badgeText = isActive ? `🖼 生图${activeImageIds.indexOf(provider.id) + 1}` : "○ 未激活";
+            badgeText = isActiveImage ? `<span class="badge-dot"></span>生图-${activeImageIds.indexOf(provider.id) + 1}` : "未激活";
         }
 
-        // 消息 tab 下已激活 provider 显示模型选择
-        let msgModelHtml = "";
-        if (currentProviderTab === 'message' && hasDualMessage && isActive) {
-            const ALL_MSG_MODELS = [...OPENAI_MODELS, ...ANTHROPIC_MODELS];
-            msgModelHtml = activeMsgIds.map((providerId, index) => {
-                if (providerId !== provider.id) return "";
-                const cfg = msgConfigs[index];
-                const customSelected = cfg.model && !ALL_MSG_MODELS.includes(cfg.model);
-                const options = ALL_MSG_MODELS.map(model => `<option value="${model}" ${cfg.model === model ? "selected" : ""}>${model}</option>`).join("");
-                return `
-                    <div class="image-slot-model" onclick="event.stopPropagation();">
-                        <span>消息${index + 1}模型</span>
-                        <select onchange="onMessageModelSelectChange(this, ${index + 1})">
-                            <option value="" ${!cfg.model ? "selected" : ""}>按模型映射</option>
-                            ${options}
-                            <option value="__custom__" ${customSelected ? "selected" : ""}>自定义输入...</option>
-                        </select>
-                        <input type="text" class="${customSelected ? "show" : ""}" value="${customSelected ? cfg.model : ""}" placeholder="输入自定义模型名" oninput="onMessageModelCustomInput(this, ${index + 1})">
-                    </div>
-                `;
-            }).join("");
-        }
-
-        const imageModelHtml = currentProviderTab === 'image' && isActive
+        const imageModelHtml = currentProviderTab === 'image' && isActiveImage
             ? activeImageIds.map((providerId, index) => {
                 if (providerId !== provider.id) return "";
                 const cfg = imageConfigs[index];
@@ -721,24 +825,29 @@ function renderProviderCards() {
 
         card.innerHTML = `
             <div class="card-header">
-                <div class="name">${provider.name}</div>
+                <div class="card-title-block">
+                    <div class="name">${provider.name}</div>
+                    ${tagHtml ? `<div class="provider-tags">${tagHtml}</div>` : ""}
+                </div>
                 <div class="card-header-right">
-                    <span class="sort-level" title="排序等级">Lv.${provider.sort_level ?? 0}</span>
                     <div class="badge">${badgeText}</div>
                 </div>
             </div>
-            ${tagHtml ? `<div class="provider-tags">${tagHtml}</div>` : ""}
             ${provider.description ? `<div class="provider-desc">${provider.description}</div>` : ""}
             <div class="url">${provider.base_url}</div>
-            ${msgModelHtml}
             ${imageModelHtml}
             <div class="key-list">${keysHtml || '<div style="color:#94a3b8;font-size:13px;text-align:center;padding:16px;">暂无 API Key</div>'}</div>
             <div class="card-actions">
-                ${activateBtn}
-                <button class="btn btn-outline" onclick="event.stopPropagation(); showAddKeyModal('${provider.id}')">+ Key</button>
-                <button class="btn btn-outline" onclick="event.stopPropagation(); showEditProviderModal('${provider.id}')">✎ 编辑</button>
-                <button class="btn btn-outline" onclick="event.stopPropagation(); showProviderModelMapModal('${provider.id}')">📐 模型映射</button>
-                <button class="btn btn-ghost" style="color:#f87171;" onclick="event.stopPropagation(); removeProvider('${provider.id}')">✕ 删除</button>
+                ${slotAssignmentHtml}
+                <div class="card-action-section card-management">
+                    <span class="card-action-label">管理</span>
+                    <div class="management-buttons">
+                        <button class="btn btn-outline" onclick="event.stopPropagation(); showAddKeyModal('${provider.id}')">+ Key</button>
+                        <button class="btn btn-outline" onclick="event.stopPropagation(); showEditProviderModal('${provider.id}')">编辑</button>
+                        <button class="btn btn-outline" onclick="event.stopPropagation(); showProviderModelMapModal('${provider.id}')">模型映射</button>
+                        <button class="btn btn-ghost delete-provider" onclick="event.stopPropagation(); removeProvider('${provider.id}')">删除</button>
+                    </div>
+                </div>
             </div>
         `;
         list.appendChild(card);
@@ -875,6 +984,12 @@ async function removeProvider(id) {
     if (configData.active_image_provider === id) {
         configData.active_image_provider = configData.providers.length > 0 ? configData.providers[0].id : "";
     }
+    if (Array.isArray(configData.active_openai_providers)) {
+        configData.active_openai_providers = configData.active_openai_providers.filter(cfg => cfg.provider_id !== id);
+    }
+    if (Array.isArray(configData.active_anthropic_providers)) {
+        configData.active_anthropic_providers = configData.active_anthropic_providers.filter(cfg => cfg.provider_id !== id);
+    }
     if (Array.isArray(configData.active_image_providers)) {
         configData.active_image_providers = configData.active_image_providers.filter(cfg => cfg.provider_id !== id);
     }
@@ -955,4 +1070,3 @@ function initProviderPage() {
     if (!configData) return loadConfig();
     render();
 }
-
