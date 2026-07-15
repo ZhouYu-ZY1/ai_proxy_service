@@ -169,4 +169,4 @@ async def forward_stream(request: Request, payload: dict, path: str, *, api_type
             return last_error_response
         break
 
-    return stream_generator(upstream_cm, response, upstream_status, api_type=api_type, input_tokens=input_tokens)
+    return stream_generator(upstream_cm, response, upstream_status, request=request, api_type=api_type, input_tokens=input_tokens)

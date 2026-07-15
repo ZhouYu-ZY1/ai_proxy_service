@@ -1,7 +1,12 @@
 import asyncio
 from datetime import datetime, timezone
 
-from core.storage import load_usage_stats, record_usage as record_usage_sync
+from core.storage import (
+    load_usage_stability,
+    load_usage_stats,
+    record_request_audit as record_request_audit_sync,
+    record_usage as record_usage_sync,
+)
 
 
 def _today_key() -> str:
@@ -15,3 +20,16 @@ async def record_usage(tokens: int = 0):
 
 async def get_usage_stats() -> dict:
     return await asyncio.to_thread(load_usage_stats, _today_key())
+
+
+async def record_request_audit(**kwargs) -> None:
+    """Record request health asynchronously; telemetry must not block proxy responses."""
+    try:
+        await asyncio.to_thread(record_request_audit_sync, **kwargs)
+    except Exception:
+        # Request forwarding must remain available if telemetry storage is unavailable.
+        return
+
+
+async def get_usage_stability(start_date: str, end_date: str, model: str, status: str, page: int = 1, page_size: int = 10) -> dict:
+    return await asyncio.to_thread(load_usage_stability, start_date, end_date, model, status, page, page_size)

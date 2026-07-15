@@ -1,8 +1,10 @@
 import logging
+import time
+import uuid
 from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -12,6 +14,7 @@ from core.routes.admin import STATIC_DIR, router as admin_router
 from core.routes.images import router as images_router
 from core.routes.proxy import router as proxy_router
 from core.storage import DATABASE_PATH, initialize_storage
+from core.usage_stats import record_request_audit
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,6 +38,60 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.middleware("http")
+async def audit_proxy_request(request, call_next):
+    """Record actual proxy outcomes without retaining request content."""
+    is_proxy_call = request.method == "POST" and request.url.path.startswith("/v1/") and not request.url.path.endswith("/count_tokens")
+    if not is_proxy_call:
+        return await call_next(request)
+
+    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    request.state.audit_model = "unknown"
+    started = time.perf_counter()
+    request.state.audit_started_at = started
+    request.state.audit_first_token_latency_ms = None
+    try:
+        response = await call_next(request)
+    except HTTPException as exc:
+        await record_request_audit(
+            request_id=request_id, model=getattr(request.state, "audit_model", "unknown"),
+            status_code=exc.status_code, total_latency_ms=round((time.perf_counter() - started) * 1000),
+            error_summary=f"Proxy response status {exc.status_code}",
+        )
+        raise
+    except Exception:
+        await record_request_audit(
+            request_id=request_id, model=getattr(request.state, "audit_model", "unknown"),
+            status_code=502, total_latency_ms=round((time.perf_counter() - started) * 1000),
+            error_summary="Request processing error",
+        )
+        raise
+
+    response.headers["X-Request-Id"] = request_id
+    original_iterator = response.body_iterator
+
+    async def audited_body():
+        status_code = response.status_code
+        error_summary = "" if status_code < 400 else f"Proxy response status {status_code}"
+        try:
+            async for chunk in original_iterator:
+                yield chunk
+        except Exception:
+            status_code = 502
+            error_summary = "Response stream interrupted"
+            raise
+        finally:
+            await record_request_audit(
+                request_id=request_id, model=getattr(request.state, "audit_model", "unknown"),
+                status_code=status_code, total_latency_ms=round((time.perf_counter() - started) * 1000),
+                first_token_latency_ms=getattr(request.state, "audit_first_token_latency_ms", None),
+                error_summary=error_summary,
+            )
+
+    response.body_iterator = audited_body()
+    return response
 
 app.add_middleware(
     CORSMiddleware,

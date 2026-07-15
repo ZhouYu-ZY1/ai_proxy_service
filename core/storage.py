@@ -20,7 +20,7 @@ DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 DATABASE_PATH = DATA_DIR / "ai_proxy.db"
 CONFIG_JSON_PATH = DATA_DIR / "config_data.json"
 USAGE_JSON_PATH = DATA_DIR / "usage_stats.json"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _LOCK = threading.RLock()
 
@@ -113,8 +113,28 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             request_count INTEGER NOT NULL DEFAULT 0,
             token_count INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS request_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            model TEXT NOT NULL DEFAULT 'unknown',
+            status_code INTEGER NOT NULL,
+            latency_ms INTEGER NOT NULL DEFAULT 0,
+            first_token_latency_ms INTEGER,
+            total_latency_ms INTEGER NOT NULL DEFAULT 0,
+            token_count INTEGER NOT NULL DEFAULT 0,
+            error_summary TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_request_audit_created_at ON request_audit(created_at);
+        CREATE INDEX IF NOT EXISTS idx_request_audit_model_created_at ON request_audit(model, created_at);
         """
     )
+    audit_columns = {row["name"] for row in connection.execute("PRAGMA table_info(request_audit)")}
+    if "first_token_latency_ms" not in audit_columns:
+        connection.execute("ALTER TABLE request_audit ADD COLUMN first_token_latency_ms INTEGER")
+    if "total_latency_ms" not in audit_columns:
+        connection.execute("ALTER TABLE request_audit ADD COLUMN total_latency_ms INTEGER NOT NULL DEFAULT 0")
+        connection.execute("UPDATE request_audit SET total_latency_ms = latency_ms")
 
 
 def initialize_storage() -> None:
@@ -404,3 +424,96 @@ def load_usage_stats(today: str) -> dict:
             "total_requests": summary["total_requests"], "total_tokens": summary["total_tokens"],
             "daily": daily, "today_requests": today_stats["requests"], "today_tokens": today_stats["tokens"],
         }
+
+
+def record_request_audit(
+    *, request_id: str, model: str, status_code: int, total_latency_ms: int,
+    first_token_latency_ms: int | None = None,
+    token_count: int = 0, error_summary: str = "",
+) -> None:
+    """Persist one proxy request outcome without storing request content."""
+    initialize_storage()
+    safe_summary = str(error_summary or "").replace("\x00", " ")[:500]
+    with _LOCK, _connection() as connection:
+        connection.execute(
+            """INSERT INTO request_audit(
+                created_at, request_id, model, status_code, latency_ms,
+                first_token_latency_ms, total_latency_ms, token_count, error_summary
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                _utc_now_iso(), str(request_id or ""), str(model or "unknown")[:200],
+                int(status_code or 502), max(int(total_latency_ms or 0), 0),
+                max(int(first_token_latency_ms), 0) if first_token_latency_ms is not None else None,
+                max(int(total_latency_ms or 0), 0),
+                max(int(token_count or 0), 0), safe_summary,
+            ),
+        )
+
+
+def load_usage_stability(start_date: str, end_date: str, model: str = "all", status: str = "all", page: int = 1, page_size: int = 10) -> dict:
+    """Return filtered request-health aggregates for the admin dashboard."""
+    initialize_storage()
+    where = ["substr(created_at, 1, 10) BETWEEN ? AND ?"]
+    params: list[Any] = [start_date, end_date]
+    if model and model != "all":
+        where.append("model = ?")
+        params.append(model)
+    if status == "success":
+        where.append("status_code BETWEEN 200 AND 399")
+    elif status == "failed":
+        where.append("(status_code < 200 OR status_code >= 400)")
+    clause = " WHERE " + " AND ".join(where)
+    page = max(int(page or 1), 1)
+    page_size = min(max(int(page_size or 10), 1), 100)
+    with _LOCK, _connection() as connection:
+        summary = connection.execute(
+            "SELECT COUNT(*) AS total, COALESCE(SUM(status_code BETWEEN 200 AND 399), 0) AS success, "
+            "AVG(first_token_latency_ms) AS first_token_latency, "
+            "COALESCE(AVG(total_latency_ms), 0) AS total_latency FROM request_audit" + clause,
+            params,
+        ).fetchone()
+        total = int(summary["total"])
+        success = int(summary["success"])
+        trend_rows = connection.execute(
+            "SELECT substr(created_at, 1, 10) AS date, COUNT(*) AS total, "
+            "COALESCE(SUM(status_code BETWEEN 200 AND 399), 0) AS success "
+            "FROM request_audit" + clause + " GROUP BY date ORDER BY date",
+            params,
+        ).fetchall()
+        model_rows = connection.execute(
+            "SELECT model, COUNT(*) AS total, COALESCE(SUM(status_code BETWEEN 200 AND 399), 0) AS success, "
+            "AVG(first_token_latency_ms) AS first_token_latency, "
+            "COALESCE(AVG(total_latency_ms), 0) AS total_latency "
+            "FROM request_audit" + clause + " GROUP BY model ORDER BY total DESC, model",
+            params,
+        ).fetchall()
+        request_count = connection.execute("SELECT COUNT(*) AS total FROM request_audit" + clause, params).fetchone()["total"]
+        page_count = max((int(request_count) + page_size - 1) // page_size, 1)
+        page = min(page, page_count)
+        request_rows = connection.execute(
+            "SELECT created_at, request_id, model, status_code, first_token_latency_ms, total_latency_ms, error_summary "
+            "FROM request_audit WHERE " + " AND ".join(where) + " "
+            "ORDER BY id DESC LIMIT ? OFFSET ?",
+            [*params, page_size, (page - 1) * page_size],
+        ).fetchall()
+    return {
+        "summary": {
+            "total": total, "success": success, "failed": total - success,
+            "success_rate": (success / total * 100) if total else 0,
+            "average_first_token_latency_ms": round(float(summary["first_token_latency"])) if summary["first_token_latency"] is not None else None,
+            "average_total_latency_ms": round(float(summary["total_latency"])),
+        },
+        "trend": [
+            {"date": row["date"], "total": row["total"], "success_rate": (row["success"] / row["total"] * 100) if row["total"] else 0}
+            for row in trend_rows
+        ],
+        "models": [
+            {"model": row["model"], "total": row["total"], "failed": row["total"] - row["success"],
+             "success_rate": (row["success"] / row["total"] * 100) if row["total"] else 0,
+             "average_first_token_latency_ms": round(float(row["first_token_latency"])) if row["first_token_latency"] is not None else None,
+             "average_total_latency_ms": round(float(row["total_latency"]))}
+            for row in model_rows
+        ],
+        "requests": [dict(row) for row in request_rows],
+        "pagination": {"page": page, "page_size": page_size, "total": int(request_count), "pages": page_count},
+    }

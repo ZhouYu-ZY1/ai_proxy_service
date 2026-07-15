@@ -70,6 +70,7 @@ async def list_models():
 async def chat_completions(request: Request, authorization: str = Header(default="")):
     verify_openai_auth(authorization)
     body = await request.json()
+    request.state.audit_model = str(body.get("model") or "unknown")
     api_type = "openai"
     input_tokens = count_input_tokens(body, api_type)
     msg_configs = get_active_openai_provider_configs()
@@ -92,6 +93,7 @@ async def chat_completions(request: Request, authorization: str = Header(default
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     is_stream = payload.get("stream", False)
+    request.state.audit_model = str(target_model or "unknown")
     logger.info("收到 OpenAI 兼容请求，模型 %s -> %s，流式 %s", body.get("model"), target_model, is_stream)
     if is_stream:
         return await forward_stream(request, payload, "/v1/chat/completions", api_type=api_type, input_tokens=input_tokens)
@@ -102,6 +104,7 @@ async def chat_completions(request: Request, authorization: str = Header(default
 async def responses(request: Request, authorization: str = Header(default="")):
     verify_openai_auth(authorization)
     body = await request.json()
+    request.state.audit_model = str(body.get("model") or "unknown")
     api_type = "openai"
     input_tokens = count_input_tokens(body, api_type)
     msg_configs = get_active_openai_provider_configs()
@@ -124,6 +127,7 @@ async def responses(request: Request, authorization: str = Header(default="")):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     is_stream = payload.get("stream", False)
+    request.state.audit_model = str(target_model or "unknown")
     logger.info("收到 OpenAI Responses 请求，模型 %s -> %s，流式 %s", body.get("model"), target_model, is_stream)
     if is_stream:
         return await forward_stream(request, payload, "/v1/responses", api_type=api_type, input_tokens=input_tokens)
@@ -134,6 +138,7 @@ async def responses(request: Request, authorization: str = Header(default="")):
 async def messages(request: Request, x_api_key: str = Header(default=""), authorization: str = Header(default="")):
     verify_anthropic_auth(x_api_key, authorization)
     body = await request.json()
+    request.state.audit_model = str(body.get("model") or "unknown")
     api_type = "anthropic"
     input_tokens = count_input_tokens(body, api_type)
     msg_configs = get_active_anthropic_provider_configs()
@@ -158,6 +163,7 @@ async def messages(request: Request, x_api_key: str = Header(default=""), author
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     is_stream = payload.get("stream", False)
+    request.state.audit_model = str(target_model or "unknown")
     logger.info("收到 Anthropic 兼容请求，模型 %s -> %s，流式 %s", body.get("model"), target_model, is_stream)
     if is_stream:
         return await forward_stream(request, payload, "/v1/messages", api_type=api_type, input_tokens=input_tokens)
@@ -183,6 +189,7 @@ async def image_generations(request: Request, authorization: str = Header(defaul
     verify_openai_auth(authorization)
     body = await request.json()
     model = body.get("model", "unknown")
+    request.state.audit_model = str(model)
     task_id = body.get("task_id")
     logger.info("收到图像生成请求，模型 %s, 任务ID %s", model, task_id)
     return await forward_image_normal(request, body, "/v1/images/generations",

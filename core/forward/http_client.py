@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from typing import TYPE_CHECKING
 from urllib.parse import urljoin
 
@@ -152,11 +153,45 @@ def _extract_sse_text(line: str) -> str:
     return "".join(parts)
 
 
+def _extract_sse_visible_text(line: str) -> str:
+    """Return only generated user-visible text, excluding SSE metadata and tool calls."""
+    line = line.strip()
+    if not line.startswith("data:"):
+        return ""
+    data_text = line.removeprefix("data:").strip()
+    if not data_text or data_text == "[DONE]":
+        return ""
+    try:
+        data = json.loads(data_text)
+    except json.JSONDecodeError:
+        return ""
+
+    parts = []
+    for choice in data.get("choices") or []:
+        delta = choice.get("delta") or {}
+        content = delta.get("content")
+        if isinstance(content, str) and content:
+            parts.append(content)
+        elif isinstance(content, list):
+            parts.extend(str(item.get("text") or "") for item in content if isinstance(item, dict) and item.get("text"))
+        # Tool calls are a meaningful first streamed output even before textual content arrives.
+        if delta.get("tool_calls"):
+            parts.append("[tool_call]")
+    if data.get("type") == "content_block_delta":
+        text = (data.get("delta") or {}).get("text")
+        if text:
+            parts.append(str(text))
+    if data.get("type") == "response.output_text.delta" and data.get("delta"):
+        parts.append(str(data["delta"]))
+    return "".join(parts)
+
+
 def stream_generator(
     upstream_cm: httpx.AsyncClient.stream,
     response: httpx.Response,
     upstream_status: int,
     *,
+    request: Request,
     api_type: str = "openai",
     input_tokens: int = 0,
 ) -> "StreamingResponse":
@@ -167,34 +202,38 @@ def stream_generator(
         chunk_count = 0
         output_text = ""
         text_buffer = ""
+
+        def consume(chunk: bytes) -> None:
+            nonlocal text_buffer, output_text
+            text_buffer += chunk.decode("utf-8", errors="ignore")
+            lines = text_buffer.splitlines(keepends=True)
+            if lines and not lines[-1].endswith(("\n", "\r")):
+                text_buffer = lines.pop()
+            else:
+                text_buffer = ""
+            for line in lines:
+                output_text += _extract_sse_text(line)
+                if (
+                    getattr(request.state, "audit_first_token_latency_ms", None) is None
+                    and _extract_sse_visible_text(line)
+                ):
+                    request.state.audit_first_token_latency_ms = round(
+                        (time.perf_counter() - request.state.audit_started_at) * 1000
+                    )
         try:
             prefetched = getattr(response, "_prefetched_chunks", None) or []
             for chunk in prefetched:
+                consume(chunk)
                 yield chunk
                 chunk_count += 1
-                text_buffer += chunk.decode("utf-8", errors="ignore")
-                lines = text_buffer.splitlines(keepends=True)
-                if lines and not lines[-1].endswith(("\n", "\r")):
-                    text_buffer = lines.pop()
-                else:
-                    text_buffer = ""
-                for line in lines:
-                    output_text += _extract_sse_text(line)
 
             stream_iter = getattr(response, "_stream_iter", None)
             if stream_iter is None:
                 stream_iter = response.aiter_bytes()
             async for chunk in stream_iter:
+                consume(chunk)
                 yield chunk
                 chunk_count += 1
-                text_buffer += chunk.decode("utf-8", errors="ignore")
-                lines = text_buffer.splitlines(keepends=True)
-                if lines and not lines[-1].endswith(("\n", "\r")):
-                    text_buffer = lines.pop()
-                else:
-                    text_buffer = ""
-                for line in lines:
-                    output_text += _extract_sse_text(line)
 
             if text_buffer:
                 output_text += _extract_sse_text(text_buffer)

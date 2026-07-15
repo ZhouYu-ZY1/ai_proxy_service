@@ -328,6 +328,7 @@ async def forward_image_form(request: Request, path: str, *, getter=get_active_b
                 "model": _extract_multipart_field(body, "model") or "image-edit",
                 "task_id": _extract_multipart_field(body, "task_id"),
             }
+            request.state.audit_model = str(payload["model"])
             logger.info(
                 "转发图像分片载荷 model=%s 任务ID=%s 体长度=%d",
                 payload["model"], payload["task_id"], len(body),

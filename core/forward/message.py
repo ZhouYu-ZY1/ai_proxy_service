@@ -342,6 +342,7 @@ async def _strategy_concurrent_normal(request, payloads, path, configs):
             errors.append(exc)
 
     if winner is not None:
+        request.state.audit_model = winner.model or "unknown"
         _log_selected_provider(
             "并发备用" if winner.slot == 3 else "并发抢跑", False,
             {"slot": winner.slot, "provider_id": winner.provider_id, "base_url": winner.base_url},
@@ -371,6 +372,7 @@ async def _strategy_sequential_normal(request, payloads, path, configs):
                 continue
             raise
         if result.response.status_code < 400 and not result.blocked:
+            request.state.audit_model = result.model or "unknown"
             _log_selected_provider("顺序主备", False, config, payloads[i])
             return result.response
         if auto_switch and i < len(configs) - 1:
@@ -444,11 +446,12 @@ async def _strategy_concurrent_stream(request, payloads, path, configs, *, api_t
             errors.append(Response(status_code=sr.status, content=b"", media_type="application/json") if sr.status else HTTPException(status_code=502, detail="Stream backup failed"))
 
     if winner_cm is not None:
+        request.state.audit_model = str((winner_payload or {}).get("model") or "unknown")
         _log_selected_provider(
             "并发备用" if winner_config and winner_config.get("slot") == 3 else "并发抢跑",
             True, winner_config, winner_payload,
         )
-        return stream_generator(winner_cm, winner_resp, winner_status, api_type=api_type, input_tokens=input_tokens)
+        return stream_generator(winner_cm, winner_resp, winner_status, request=request, api_type=api_type, input_tokens=input_tokens)
 
     last = errors[-1] if errors else HTTPException(status_code=502, detail="All message providers failed")
     if isinstance(last, Response):
@@ -473,8 +476,9 @@ async def _strategy_sequential_stream(request, payloads, path, configs, *, api_t
                 continue
             raise
         if sr.upstream_cm is not None:
+            request.state.audit_model = sr.model or "unknown"
             _log_selected_provider("顺序主备", True, config, payloads[i])
-            return stream_generator(sr.upstream_cm, sr.response, sr.status, api_type=api_type, input_tokens=input_tokens)
+            return stream_generator(sr.upstream_cm, sr.response, sr.status, request=request, api_type=api_type, input_tokens=input_tokens)
         if auto_switch and i < len(configs) - 1:
             logger.warning("消息流式 slot %s 返回 %s，切换至备用", config.get("slot"), sr.status)
             continue
@@ -493,6 +497,7 @@ async def _record_normal_usage(response, *, api_type: str = "openai", input_toke
 
 
 async def forward_message_normal(request: Request, payloads: list[dict], path: str, configs: list[dict], *, api_type: str = "openai", input_tokens: int = 0):
+    request.state.audit_model = str((payloads[0] if payloads else {}).get("model") or "unknown")
     concurrent = is_message_concurrent_enabled()
     if len(configs) >= 2:
         configs = configs[:3]
@@ -507,6 +512,7 @@ async def forward_message_normal(request: Request, payloads: list[dict], path: s
         )
 
     result = await _message_single_normal(request, payloads[0], path, configs[0])
+    request.state.audit_model = result.model or "unknown"
     await _record_normal_usage(result.response, api_type=api_type, input_tokens=input_tokens)
     return Response(
         content=result.response.content, status_code=result.response.status_code,
@@ -515,6 +521,7 @@ async def forward_message_normal(request: Request, payloads: list[dict], path: s
 
 
 async def forward_message_stream(request: Request, payloads: list[dict], path: str, configs: list[dict], *, api_type: str = "openai", input_tokens: int = 0):
+    request.state.audit_model = str((payloads[0] if payloads else {}).get("model") or "unknown")
     concurrent = is_message_concurrent_enabled()
     if len(configs) >= 2:
         configs = configs[:3]
@@ -524,5 +531,6 @@ async def forward_message_stream(request: Request, payloads: list[dict], path: s
 
     sr = await _message_single_stream_open(request, payloads[0], path, configs[0])
     if sr.upstream_cm is not None:
-        return stream_generator(sr.upstream_cm, sr.response, sr.status, api_type=api_type, input_tokens=input_tokens)
+        request.state.audit_model = sr.model or "unknown"
+        return stream_generator(sr.upstream_cm, sr.response, sr.status, request=request, api_type=api_type, input_tokens=input_tokens)
     return Response(status_code=sr.status, content=b'{"error":{"message":"Stream open failed"}}', media_type="application/json")

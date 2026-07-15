@@ -1,4 +1,5 @@
 import logging
+from datetime import date
 from pathlib import Path
 
 import httpx
@@ -17,7 +18,7 @@ from core.config_manager import (
     save_global_model_map,
     set_provider_model_map,
 )
-from core.usage_stats import get_usage_stats
+from core.usage_stats import get_usage_stability, get_usage_stats
 
 logger = logging.getLogger("ai_proxy_service")
 
@@ -51,6 +52,28 @@ async def update_config(request: Request):
 @router.get("/api/usage-stats")
 async def usage_stats():
     return JSONResponse(content=await get_usage_stats())
+
+
+@router.get("/api/usage/stability")
+async def usage_stability(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    model: str = "all",
+    status: str = "all",
+    page: int = 1,
+):
+    try:
+        start = date.fromisoformat(start_date) if start_date else date.today()
+        end = date.fromisoformat(end_date) if end_date else date.today()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="start_date and end_date must use YYYY-MM-DD") from exc
+    if start > end:
+        raise HTTPException(status_code=422, detail="start_date must not be after end_date")
+    if (end - start).days > 366:
+        raise HTTPException(status_code=422, detail="date range must not exceed 366 days")
+    if status not in {"all", "success", "failed"}:
+        raise HTTPException(status_code=422, detail="status must be all, success, or failed")
+    return JSONResponse(content=await get_usage_stability(start.isoformat(), end.isoformat(), model, status, page))
 
 
 @router.get("/api/model-map")
