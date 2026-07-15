@@ -20,6 +20,7 @@ from core.forward.http_client import (
 )
 from core.token_counter import count_tokens_from_response
 from core.usage_stats import record_usage
+from core.forward.proxy_manager import ProxyRoute
 
 logger = logging.getLogger("ai_proxy_service")
 
@@ -78,12 +79,13 @@ def _slot_timeout(config: dict) -> httpx.Timeout:
 # ---------------------------------------------------------------------------
 
 async def _message_single_normal(
-    request: Request, payload: dict, path: str, config: dict,
+    request: Request, payload: dict, path: str, config: dict, route: ProxyRoute | None = None,
 ) -> NormalResult:
+    route = route or getattr(request.state, "proxy_route", None)
     base_url = config["base_url"]
     api_key = config["api_key"]
-    target_url = _build_target_url(base_url, path)
-    headers = _build_forward_headers(request, api_key)
+    target_url = _build_target_url(base_url, path, route)
+    headers = _build_forward_headers(request, api_key, route=route)
     retry_attempts = config.get("retry_attempts", RETRY_ATTEMPTS)
     timeout = _slot_timeout(config)
     logger.info(
@@ -95,7 +97,7 @@ async def _message_single_normal(
     last_response = None
     for attempt in range(1, retry_attempts + 1):
         try:
-            response = await get_http_client().post(
+            response = await get_http_client(route).post(
                 target_url, content=_json_bytes(payload), headers=headers, timeout=timeout,
             )
         except httpx.PoolTimeout as exc:
@@ -173,12 +175,13 @@ async def _message_single_normal_result(request, payload, path, config):
 
 
 async def _message_single_stream_open(
-    request: Request, payload: dict, path: str, config: dict,
+    request: Request, payload: dict, path: str, config: dict, route: ProxyRoute | None = None,
 ) -> StreamResult:
+    route = route or getattr(request.state, "proxy_route", None)
     base_url = config["base_url"]
     api_key = config["api_key"]
-    target_url = _build_target_url(base_url, path)
-    headers = _build_forward_headers(request, api_key, is_stream=True)
+    target_url = _build_target_url(base_url, path, route)
+    headers = _build_forward_headers(request, api_key, is_stream=True, route=route)
     retry_attempts = config.get("retry_attempts", RETRY_ATTEMPTS)
     timeout = _slot_timeout(config)
     logger.info(
@@ -193,7 +196,7 @@ async def _message_single_stream_open(
     for attempt in range(1, retry_attempts + 1):
         upstream_cm = None
         try:
-            upstream_cm = get_http_client().stream(
+            upstream_cm = get_http_client(route).stream(
                 "POST", target_url, content=_json_bytes(payload), headers=headers, timeout=timeout,
             )
             response = await upstream_cm.__aenter__()

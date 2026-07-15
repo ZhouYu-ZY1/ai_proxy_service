@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse, Response
 from core.config_manager import get_active_base_url_and_key
 from core.forward.http_client import (
     RETRY_ATTEMPTS,
+    _apply_url_proxy_auth,
     _build_forward_headers,
     _build_target_url,
     _json_bytes,
@@ -21,19 +22,21 @@ from core.forward.http_client import (
 )
 from core.token_counter import count_tokens_from_response
 from core.usage_stats import record_usage
+from core.forward.proxy_manager import ProxyRoute
 
 logger = logging.getLogger("ai_proxy_service")
 
 
-async def forward_normal(request: Request, payload: dict, path: str, *, api_type: str = "openai", input_tokens: int = 0, getter=get_active_base_url_and_key):
+async def forward_normal(request: Request, payload: dict, path: str, *, api_type: str = "openai", input_tokens: int = 0, getter=get_active_base_url_and_key, route: ProxyRoute | None = None):
+    route = route or getattr(request.state, "proxy_route", None)
     base_url, api_key = getter()
-    target_url = _build_target_url(base_url, path)
-    headers = _build_forward_headers(request, api_key)
+    target_url = _build_target_url(base_url, path, route)
+    headers = _build_forward_headers(request, api_key, route=route)
     logger.info("转发请求至 %s，密钥 %s", base_url, _mask_key(api_key))
     last_response = None
     for attempt in range(1, RETRY_ATTEMPTS + 1):
         try:
-            response = await get_http_client().post(target_url, content=_json_bytes(payload), headers=headers)
+            response = await get_http_client(route).post(target_url, content=_json_bytes(payload), headers=headers)
         except httpx.PoolTimeout as exc:
             if _should_retry_exception(attempt):
                 logger.warning("上游连接池超时，重试 %d/%d：%s", attempt, RETRY_ATTEMPTS, exc)
@@ -80,17 +83,19 @@ async def forward_normal(request: Request, payload: dict, path: str, *, api_type
     )
 
 
-async def forward_form(request: Request, path: str, *, getter=get_active_base_url_and_key):
+async def forward_form(request: Request, path: str, *, getter=get_active_base_url_and_key, route: ProxyRoute | None = None):
+    route = route or getattr(request.state, "proxy_route", None)
     base_url, api_key = getter()
-    target_url = _build_target_url(base_url, path)
+    target_url = _build_target_url(base_url, path, route)
     content_type = request.headers.get("content-type", "")
     headers = {"Content-Type": content_type}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    headers = _apply_url_proxy_auth(headers, route)
     logger.info("转发分片请求至 %s，密钥 %s", base_url, _mask_key(api_key))
     try:
         body = await request.body()
-        response = await get_http_client().post(target_url, content=body, headers=headers)
+        response = await get_http_client(route).post(target_url, content=body, headers=headers)
     except httpx.PoolTimeout as exc:
         logger.error("上游连接池超时：%s", exc)
         raise HTTPException(status_code=503, detail="Upstream connection pool is busy") from exc
@@ -107,17 +112,18 @@ async def forward_form(request: Request, path: str, *, getter=get_active_base_ur
     )
 
 
-async def forward_stream(request: Request, payload: dict, path: str, *, api_type: str = "openai", input_tokens: int = 0, getter=get_active_base_url_and_key):
+async def forward_stream(request: Request, payload: dict, path: str, *, api_type: str = "openai", input_tokens: int = 0, getter=get_active_base_url_and_key, route: ProxyRoute | None = None):
+    route = route or getattr(request.state, "proxy_route", None)
     base_url, api_key = getter()
-    target_url = _build_target_url(base_url, path)
-    headers = _build_forward_headers(request, api_key, is_stream=True)
+    target_url = _build_target_url(base_url, path, route)
+    headers = _build_forward_headers(request, api_key, is_stream=True, route=route)
     logger.info("转发流式请求至 %s，密钥 %s", base_url, _mask_key(api_key))
 
     last_error_response = None
     for attempt in range(1, RETRY_ATTEMPTS + 1):
         upstream_cm = None
         try:
-            upstream_cm = get_http_client().stream("POST", target_url, content=_json_bytes(payload), headers=headers)
+            upstream_cm = get_http_client(route).stream("POST", target_url, content=_json_bytes(payload), headers=headers)
             response = await upstream_cm.__aenter__()
         except httpx.PoolTimeout as exc:
             if _should_retry_exception(attempt):

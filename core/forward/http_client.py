@@ -20,6 +20,7 @@ from core.config import (
 )
 from core.token_counter import count_output_tokens
 from core.usage_stats import record_usage
+from core.forward.proxy_manager import ProxyRoute, wrap_via_url_proxy
 
 logger = logging.getLogger("ai_proxy_service")
 
@@ -31,6 +32,8 @@ BROWSER_USER_AGENT = (
 RETRY_ATTEMPTS = 3
 
 http_client: httpx.AsyncClient
+_proxy_clients: dict[str, httpx.AsyncClient] = {}
+_client_options: dict = {}
 image_semaphore = asyncio.Semaphore(MAX_CONCURRENT_IMAGE_REQUESTS)
 
 
@@ -52,13 +55,19 @@ def _retry_delay_seconds(attempt: int) -> float:
     return min(0.5 * attempt, 2.0)
 
 
-def get_http_client() -> httpx.AsyncClient:
-    return http_client
+def get_http_client(route: ProxyRoute | None = None) -> httpx.AsyncClient:
+    if route is None or route.proxy_url is None:
+        return http_client
+    client = _proxy_clients.get(route.key)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(proxy=route.proxy_url, **_client_options)
+        _proxy_clients[route.key] = client
+    return client
 
 
 def init_http_client(timeout: int):
-    global http_client
-    http_client = httpx.AsyncClient(
+    global http_client, _client_options
+    _client_options = dict(
         timeout=httpx.Timeout(
             timeout,
             connect=UPSTREAM_CONNECT_TIMEOUT,
@@ -69,11 +78,15 @@ def init_http_client(timeout: int):
             max_keepalive_connections=UPSTREAM_MAX_KEEPALIVE_CONNECTIONS,
         ),
     )
+    http_client = httpx.AsyncClient(**_client_options)
 
 
 async def close_http_client():
-    global http_client
+    global http_client, _proxy_clients
     await http_client.aclose()
+    for client in _proxy_clients.values():
+        await client.aclose()
+    _proxy_clients = {}
 
 
 def _mask_key(key: str) -> str:
@@ -82,11 +95,28 @@ def _mask_key(key: str) -> str:
     return key[:6] + "****" + key[-5:]
 
 
-def _build_target_url(base_url: str, path: str) -> str:
-    return urljoin(base_url.rstrip("/") + "/", path.lstrip("/"))
+def _build_target_url(base_url: str, path: str, route: ProxyRoute | None = None) -> str:
+    target = urljoin(base_url.rstrip("/") + "/", path.lstrip("/"))
+    if route is not None and route.is_url_proxy and route.url_gateway:
+        return wrap_via_url_proxy(route.url_gateway, target)
+    return target
 
 
-def _build_forward_headers(request: Request, api_key: str, is_stream: bool = False) -> dict:
+def _apply_url_proxy_auth(headers: dict, route: ProxyRoute | None = None) -> dict:
+    """Attach optional gateway auth for URL proxy routes."""
+    if route is None or not route.is_url_proxy or not route.url_auth_token:
+        return headers
+    header_name = (route.url_auth_header or "x-proxy-key").strip() or "x-proxy-key"
+    headers[header_name] = route.url_auth_token
+    return headers
+
+
+def _build_forward_headers(
+    request: Request,
+    api_key: str,
+    is_stream: bool = False,
+    route: ProxyRoute | None = None,
+) -> dict:
     headers = dict(request.headers)
     headers_to_remove = ["host", "connection", "content-length", "transfer-encoding"]
     for key in headers_to_remove:
@@ -97,7 +127,7 @@ def _build_forward_headers(request: Request, api_key: str, is_stream: bool = Fal
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
         headers["x-api-key"] = api_key
-    return headers
+    return _apply_url_proxy_auth(headers, route)
 
 
 def _json_bytes(data: dict) -> bytes:

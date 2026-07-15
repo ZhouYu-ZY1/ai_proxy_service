@@ -19,11 +19,37 @@ from core.forward import (
     verify_openai_auth,
 )
 from core.model import prepare_anthropic_body, prepare_openai_body
+from core.forward.proxy_manager import ProxyRoute, proxy_manager
 from core.token_counter import count_input_tokens
 
 logger = logging.getLogger("ai_proxy_service")
 
 router = APIRouter()
+
+
+async def _forward_chat_with_proxy(request: Request, operation):
+    """Run one chat request over each candidate route, preserving route per attempt."""
+    last_response = None
+    last_error = None
+    candidates = proxy_manager.candidates()
+    for route in candidates:
+        request.state.proxy_route = route
+        logger.info("聊天请求线路：%s", route.name)
+        try:
+            response = await operation()
+        except HTTPException as exc:
+            last_error = exc
+            logger.warning("聊天线路 %s 失败：%s", route.name, exc.detail)
+            continue
+        if getattr(response, "status_code", 502) < 400:
+            return response
+        last_response = response
+        logger.warning("聊天线路 %s 返回 %s，尝试下一线路", route.name, response.status_code)
+    if last_response is not None:
+        return last_response
+    if last_error is not None:
+        raise last_error
+    raise HTTPException(status_code=502, detail="No upstream route available")
 
 MODEL_LIST = [
     {"id": "openai-low", "object": "model", "owned_by": "ai-proxy-service"},
@@ -86,8 +112,8 @@ async def chat_completions(request: Request, authorization: str = Header(default
             body.get("model"), payloads[0].get("model"), payloads[1].get("model"), is_stream,
         )
         if is_stream:
-            return await forward_message_stream(request, payloads, "/v1/chat/completions", msg_configs, api_type=api_type, input_tokens=input_tokens)
-        return await forward_message_normal(request, payloads, "/v1/chat/completions", msg_configs, api_type=api_type, input_tokens=input_tokens)
+            return await _forward_chat_with_proxy(request, lambda: forward_message_stream(request, payloads, "/v1/chat/completions", msg_configs, api_type=api_type, input_tokens=input_tokens))
+        return await _forward_chat_with_proxy(request, lambda: forward_message_normal(request, payloads, "/v1/chat/completions", msg_configs, api_type=api_type, input_tokens=input_tokens))
     try:
         payload, target_model = prepare_openai_body(body)
     except ValueError as exc:
@@ -96,8 +122,8 @@ async def chat_completions(request: Request, authorization: str = Header(default
     request.state.audit_model = str(target_model or "unknown")
     logger.info("收到 OpenAI 兼容请求，模型 %s -> %s，流式 %s", body.get("model"), target_model, is_stream)
     if is_stream:
-        return await forward_stream(request, payload, "/v1/chat/completions", api_type=api_type, input_tokens=input_tokens)
-    return await forward_normal(request, payload, "/v1/chat/completions", api_type=api_type, input_tokens=input_tokens)
+        return await _forward_chat_with_proxy(request, lambda: forward_stream(request, payload, "/v1/chat/completions", api_type=api_type, input_tokens=input_tokens))
+    return await _forward_chat_with_proxy(request, lambda: forward_normal(request, payload, "/v1/chat/completions", api_type=api_type, input_tokens=input_tokens))
 
 
 @router.post("/v1/responses")
@@ -120,8 +146,8 @@ async def responses(request: Request, authorization: str = Header(default="")):
             body.get("model"), payloads[0].get("model"), payloads[1].get("model"), is_stream,
         )
         if is_stream:
-            return await forward_message_stream(request, payloads, "/v1/responses", msg_configs, api_type=api_type, input_tokens=input_tokens)
-        return await forward_message_normal(request, payloads, "/v1/responses", msg_configs, api_type=api_type, input_tokens=input_tokens)
+            return await _forward_chat_with_proxy(request, lambda: forward_message_stream(request, payloads, "/v1/responses", msg_configs, api_type=api_type, input_tokens=input_tokens))
+        return await _forward_chat_with_proxy(request, lambda: forward_message_normal(request, payloads, "/v1/responses", msg_configs, api_type=api_type, input_tokens=input_tokens))
     try:
         payload, target_model = prepare_openai_body(body)
     except ValueError as exc:
@@ -130,8 +156,8 @@ async def responses(request: Request, authorization: str = Header(default="")):
     request.state.audit_model = str(target_model or "unknown")
     logger.info("收到 OpenAI Responses 请求，模型 %s -> %s，流式 %s", body.get("model"), target_model, is_stream)
     if is_stream:
-        return await forward_stream(request, payload, "/v1/responses", api_type=api_type, input_tokens=input_tokens)
-    return await forward_normal(request, payload, "/v1/responses", api_type=api_type, input_tokens=input_tokens)
+        return await _forward_chat_with_proxy(request, lambda: forward_stream(request, payload, "/v1/responses", api_type=api_type, input_tokens=input_tokens))
+    return await _forward_chat_with_proxy(request, lambda: forward_normal(request, payload, "/v1/responses", api_type=api_type, input_tokens=input_tokens))
 
 
 @router.post("/v1/messages")
@@ -154,8 +180,8 @@ async def messages(request: Request, x_api_key: str = Header(default=""), author
             body.get("model"), payloads[0].get("model"), payloads[1].get("model"), is_stream,
         )
         if is_stream:
-            return await forward_message_stream(request, payloads, "/v1/messages", msg_configs, api_type=api_type, input_tokens=input_tokens)
-        return await forward_message_normal(request, payloads, "/v1/messages", msg_configs, api_type=api_type, input_tokens=input_tokens)
+            return await _forward_chat_with_proxy(request, lambda: forward_message_stream(request, payloads, "/v1/messages", msg_configs, api_type=api_type, input_tokens=input_tokens))
+        return await _forward_chat_with_proxy(request, lambda: forward_message_normal(request, payloads, "/v1/messages", msg_configs, api_type=api_type, input_tokens=input_tokens))
     provider = get_active_provider()
     process_system = provider.get("process_system_prompt", False) if provider else False
     try:
@@ -166,8 +192,8 @@ async def messages(request: Request, x_api_key: str = Header(default=""), author
     request.state.audit_model = str(target_model or "unknown")
     logger.info("收到 Anthropic 兼容请求，模型 %s -> %s，流式 %s", body.get("model"), target_model, is_stream)
     if is_stream:
-        return await forward_stream(request, payload, "/v1/messages", api_type=api_type, input_tokens=input_tokens)
-    return await forward_normal(request, payload, "/v1/messages", api_type=api_type, input_tokens=input_tokens)
+        return await _forward_chat_with_proxy(request, lambda: forward_stream(request, payload, "/v1/messages", api_type=api_type, input_tokens=input_tokens))
+    return await _forward_chat_with_proxy(request, lambda: forward_normal(request, payload, "/v1/messages", api_type=api_type, input_tokens=input_tokens))
 
 
 @router.post("/v1/messages/count_tokens")

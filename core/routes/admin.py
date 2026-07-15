@@ -3,6 +3,7 @@ from datetime import date
 from pathlib import Path
 
 import httpx
+import time
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -19,6 +20,14 @@ from core.config_manager import (
     set_provider_model_map,
 )
 from core.usage_stats import get_usage_stability, get_usage_stats
+from core.forward.proxy_manager import (
+    DEFAULT_URL_AUTH_HEADER,
+    SUPPORTED_PROXY_TYPES,
+    normalize_url_gateway,
+    proxy_manager,
+    proxy_url_from_config,
+    wrap_via_url_proxy,
+)
 
 logger = logging.getLogger("ai_proxy_service")
 
@@ -41,10 +50,119 @@ async def get_config():
     return JSONResponse(content=load_config_data())
 
 
+def _proxy_test_failure(proxy_label: str, started: float, exc: Exception, *, unexpected: bool = False):
+    elapsed = round((time.perf_counter() - started) * 1000)
+    if unexpected:
+        detail = f"{type(exc).__name__}: {str(exc).strip() or '未知错误'}"
+        logger.exception("代理连通性测试出现未处理异常：%s，耗时=%dms", proxy_label, elapsed)
+    else:
+        error_type = type(exc).__name__
+        error_message = str(exc).strip()
+        detail = f"{error_type}: {error_message}" if error_message else error_type
+        logger.warning("代理连通性测试失败：%s，耗时=%dms，异常=%s", proxy_label, elapsed, repr(exc))
+    return JSONResponse(
+        status_code=200,
+        content={"ok": False, "latency_ms": elapsed, "message": detail[:300]},
+    )
+
+
+def _proxy_test_success(proxy_label: str, started: float, response: httpx.Response):
+    elapsed = round((time.perf_counter() - started) * 1000)
+    body_preview = response.text[:300].replace("\n", " ").replace("\r", " ")
+    logger.info(
+        "代理连通性测试完成：%s，状态=%d，耗时=%dms，响应=%s",
+        proxy_label, response.status_code, elapsed, body_preview or "<empty>",
+    )
+    return {
+        "ok": response.status_code < 500,
+        "status_code": response.status_code,
+        "latency_ms": elapsed,
+        "message": f"HTTP {response.status_code}" if response.status_code < 500 else "代理返回服务端错误",
+    }
+
+
+@router.post("/api/proxies/test")
+async def test_proxy(request: Request):
+    item = await request.json()
+    proxy_type = str(item.get("type") or "").lower()
+    if proxy_type not in SUPPORTED_PROXY_TYPES:
+        raise HTTPException(status_code=400, detail="Unsupported proxy type")
+
+    if proxy_type == "url":
+        gateway = normalize_url_gateway(str(item.get("server") or ""))
+        if not gateway:
+            raise HTTPException(status_code=400, detail="URL gateway must be absolute http(s) URL")
+        proxy_label = f"url://{gateway}"
+        test_url = wrap_via_url_proxy(gateway, "https://www.baidu.com")
+        headers = {}
+        token = str(item.get("password") or "").strip()
+        if token:
+            header_name = str(item.get("username") or "").strip() or DEFAULT_URL_AUTH_HEADER
+            headers[header_name] = token
+        logger.info("开始测试 URL 代理连通性：%s -> %s", proxy_label, test_url)
+        started = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(12, connect=8),
+                trust_env=False,
+            ) as client:
+                response = await client.get(test_url, headers=headers)
+        except httpx.HTTPError as exc:
+            return _proxy_test_failure(proxy_label, started, exc)
+        except Exception as exc:
+            return _proxy_test_failure(proxy_label, started, exc, unexpected=True)
+        return _proxy_test_success(proxy_label, started, response)
+
+    try:
+        port = int(item.get("port"))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Proxy port is invalid") from exc
+    if not str(item.get("server") or "").strip() or not 1 <= port <= 65535:
+        raise HTTPException(status_code=400, detail="Proxy server or port is invalid")
+    proxy_label = f"{proxy_type}://{str(item.get('server') or '').strip()}:{port}"
+    logger.info("开始测试代理连通性：%s", proxy_label)
+    started = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(
+            proxy=proxy_url_from_config({**item, "port": port}),
+            timeout=httpx.Timeout(12, connect=8),
+            trust_env=False,
+        ) as client:
+            response = await client.get("https://www.baidu.com")
+    except httpx.HTTPError as exc:
+        return _proxy_test_failure(proxy_label, started, exc)
+    except Exception as exc:
+        return _proxy_test_failure(proxy_label, started, exc, unexpected=True)
+    return _proxy_test_success(proxy_label, started, response)
+
+
 @router.post("/api/config")
 async def update_config(request: Request):
     data = await request.json()
+    for item in data.get("proxies") or []:
+        proxy_type = str(item.get("type") or "").lower()
+        if proxy_type not in SUPPORTED_PROXY_TYPES:
+            raise HTTPException(status_code=400, detail="Unsupported proxy type")
+        if not str(item.get("server") or "").strip():
+            raise HTTPException(status_code=400, detail="Proxy server is required")
+        if proxy_type == "url":
+            gateway = normalize_url_gateway(str(item.get("server") or ""))
+            if not gateway:
+                raise HTTPException(status_code=400, detail="URL gateway must be absolute http(s) URL")
+            item["server"] = gateway
+            item["port"] = 0
+            item["username"] = str(item.get("username") or "").strip() or DEFAULT_URL_AUTH_HEADER
+            item["password"] = str(item.get("password") or "")
+            continue
+        try:
+            port = int(item.get("port"))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Proxy port is invalid") from exc
+        if not 1 <= port <= 65535:
+            raise HTTPException(status_code=400, detail="Proxy port is invalid")
+        item["port"] = port
     save_config_data(data)
+    proxy_manager.reset()
     logger.info("配置已更新，当前激活: %s", data.get("active_provider"))
     return JSONResponse(content=load_config_data())
 
@@ -173,6 +291,7 @@ async def favicon():
 
 @router.get("/admin")
 @router.get("/admin/usage")
+@router.get("/admin/proxy")
 @router.get("/admin/chat")
 async def admin_page():
     return FileResponse(str(STATIC_DIR / "index.html"))

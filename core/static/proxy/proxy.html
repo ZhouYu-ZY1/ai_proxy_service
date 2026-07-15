@@ -1,0 +1,20 @@
+<div class="proxy-page">
+    <div class="page-header-row proxy-page-header">
+        <div class="page-header-left">
+            <div class="page-eyebrow">CHAT ROUTES</div>
+            <h2 class="page-title">代理配置</h2>
+            <p class="proxy-page-subtitle">聊天请求按顺序轮换代理（SOCKS5 / HTTP / HTTPS / URL 网关），直连始终作为最终降级线路。</p>
+        </div>
+        <div class="proxy-header-actions">
+            <button class="btn btn-outline" type="button" onclick="addProxy()">+ 添加代理</button>
+            <button class="btn btn-primary" type="button" onclick="saveProxies()">保存配置</button>
+        </div>
+    </div>
+
+    <section class="proxy-panel">
+        <div class="proxy-panel-heading"><div><h3>线路顺序</h3><span>每个聊天请求只消耗一个轮换位置，线路失败时继续尝试后续线路。</span></div><span class="proxy-count" id="proxyCount">0 条代理</span></div>
+        <div class="proxy-direct-line"><span class="proxy-line-mark direct"></span><strong>DIRECT</strong><span>直连</span><span class="proxy-direct-note">固定保留</span></div>
+        <div id="proxyRows" class="proxy-rows"></div>
+        <div id="proxyEmpty" class="proxy-empty">还没有代理线路，当前聊天请求将全部直连。</div>
+    </section>
+</div>

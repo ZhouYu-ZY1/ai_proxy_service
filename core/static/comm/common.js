@@ -55,6 +55,7 @@ initTheme();
 const ADMIN_ROUTES = {
     provider: { path: "/admin", title: "服务商配置", fragment: proxyUrl("/static/provider/provider.html"), style: proxyUrl("/static/provider/provider.css"), script: proxyUrl("/static/provider/provider.js"), init: "initProviderPage" },
     usage: { path: "/admin/usage", title: "使用数据", fragment: proxyUrl("/static/usage/usage.html"), style: proxyUrl("/static/usage/usage.css"), script: proxyUrl("/static/usage/usage.js"), init: "initUsagePage" },
+    proxy: { path: "/admin/proxy", title: "代理配置", fragment: proxyUrl("/static/proxy/proxy.html"), style: proxyUrl("/static/proxy/proxy.css"), script: proxyUrl("/static/proxy/proxy.js"), init: "initProxyPage" },
     chat: { path: "/admin/chat", title: "在线聊天", fragment: proxyUrl("/static/chat/chat.html"), style: proxyUrl("/static/chat/chat.css"), script: proxyUrl("/static/chat/chat.js"), init: "initChatPage" },
 };
 
@@ -66,6 +67,7 @@ function appPath(path) {
 function getCurrentRouteName() {
     const path = window.location.pathname.replace(/\/$/, "");
     if (path.endsWith("/admin/usage")) return "usage";
+    if (path.endsWith("/admin/proxy")) return "proxy";
     if (path.endsWith("/admin/chat")) return "chat";
     return "provider";
 }
