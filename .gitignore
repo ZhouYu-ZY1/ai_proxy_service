@@ -1,6 +1,12 @@
 android_ai_chat/
 ai_image/
 data/
+.playwright-cli/
+.agents/
+docs/
+output/
+tests/
+
 
 __pycache__/
 *.py[cod]
