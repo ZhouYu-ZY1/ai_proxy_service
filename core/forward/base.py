@@ -1,10 +1,12 @@
 import asyncio
 import logging
+import time
 
 import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
+from core.config import STREAM_IDLE_TIMEOUT_SECONDS
 from core.config_manager import get_active_base_url_and_key
 from core.forward.http_client import (
     RETRY_ATTEMPTS,
@@ -35,6 +37,7 @@ async def forward_normal(request: Request, payload: dict, path: str, *, api_type
     logger.info("转发请求至 %s，密钥 %s", base_url, _mask_key(api_key))
     last_response = None
     for attempt in range(1, RETRY_ATTEMPTS + 1):
+        started_at = time.monotonic()
         try:
             response = await get_http_client(route).post(target_url, content=_json_bytes(payload), headers=headers)
         except httpx.PoolTimeout as exc:
@@ -66,6 +69,14 @@ async def forward_normal(request: Request, payload: dict, path: str, *, api_type
                 attempt,
                 _max_attempts_for_status(response.status_code),
                 response.text[:1000],
+            )
+            await asyncio.sleep(_retry_delay_seconds(attempt))
+            continue
+        elapsed = time.monotonic() - started_at
+        if response.status_code < 400 and elapsed > STREAM_IDLE_TIMEOUT_SECONDS and attempt < RETRY_ATTEMPTS:
+            logger.warning(
+                "上游非流式耗时 %.1fs 超过 %ds，重试 %d/%d",
+                elapsed, STREAM_IDLE_TIMEOUT_SECONDS, attempt, RETRY_ATTEMPTS,
             )
             await asyncio.sleep(_retry_delay_seconds(attempt))
             continue

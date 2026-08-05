@@ -450,11 +450,17 @@ def record_request_audit(
         )
 
 
-def load_usage_stability(start_date: str, end_date: str, model: str = "all", status: str = "all", page: int = 1, page_size: int = 10) -> dict:
+def load_usage_stability(start_time: str | None, end_time: str | None, model: str = "all", status: str = "all", page: int = 1, page_size: int = 10) -> dict:
     """Return filtered request-health aggregates for the admin dashboard."""
     initialize_storage()
-    where = ["substr(created_at, 1, 10) BETWEEN ? AND ?"]
-    params: list[Any] = [start_date, end_date]
+    where: list[str] = []
+    params: list[Any] = []
+    if start_time:
+        where.append("created_at >= ?")
+        params.append(start_time)
+    if end_time:
+        where.append("created_at < ?")
+        params.append(end_time)
     if model and model != "all":
         where.append("model = ?")
         params.append(model)
@@ -462,7 +468,7 @@ def load_usage_stability(start_date: str, end_date: str, model: str = "all", sta
         where.append("status_code BETWEEN 200 AND 399")
     elif status == "failed":
         where.append("(status_code < 200 OR status_code >= 400)")
-    clause = " WHERE " + " AND ".join(where)
+    clause = " WHERE " + " AND ".join(where) if where else ""
     page = max(int(page or 1), 1)
     page_size = min(max(int(page_size or 10), 1), 100)
     with _LOCK, _connection() as connection:
@@ -475,9 +481,9 @@ def load_usage_stability(start_date: str, end_date: str, model: str = "all", sta
         total = int(summary["total"])
         success = int(summary["success"])
         trend_rows = connection.execute(
-            "SELECT substr(created_at, 1, 10) AS date, COUNT(*) AS total, "
+            "SELECT substr(created_at, 1, 13) || ':00:00Z' AS hour, COUNT(*) AS total, "
             "COALESCE(SUM(status_code BETWEEN 200 AND 399), 0) AS success "
-            "FROM request_audit" + clause + " GROUP BY date ORDER BY date",
+            "FROM request_audit" + clause + " GROUP BY substr(created_at, 1, 13) ORDER BY hour",
             params,
         ).fetchall()
         model_rows = connection.execute(
@@ -492,7 +498,7 @@ def load_usage_stability(start_date: str, end_date: str, model: str = "all", sta
         page = min(page, page_count)
         request_rows = connection.execute(
             "SELECT created_at, request_id, model, status_code, first_token_latency_ms, total_latency_ms, error_summary "
-            "FROM request_audit WHERE " + " AND ".join(where) + " "
+            "FROM request_audit" + clause + " "
             "ORDER BY id DESC LIMIT ? OFFSET ?",
             [*params, page_size, (page - 1) * page_size],
         ).fetchall()
@@ -504,7 +510,7 @@ def load_usage_stability(start_date: str, end_date: str, model: str = "all", sta
             "average_total_latency_ms": round(float(summary["total_latency"])),
         },
         "trend": [
-            {"date": row["date"], "total": row["total"], "success_rate": (row["success"] / row["total"] * 100) if row["total"] else 0}
+            {"hour": row["hour"], "total": row["total"], "success_rate": (row["success"] / row["total"] * 100) if row["total"] else 0}
             for row in trend_rows
         ],
         "models": [

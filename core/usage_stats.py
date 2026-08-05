@@ -31,5 +31,5 @@ async def record_request_audit(**kwargs) -> None:
         return
 
 
-async def get_usage_stability(start_date: str, end_date: str, model: str, status: str, page: int = 1, page_size: int = 10) -> dict:
-    return await asyncio.to_thread(load_usage_stability, start_date, end_date, model, status, page, page_size)
+async def get_usage_stability(start_time: str | None, end_time: str | None, model: str, status: str, page: int = 1, page_size: int = 10) -> dict:
+    return await asyncio.to_thread(load_usage_stability, start_time, end_time, model, status, page, page_size)

@@ -11,9 +11,15 @@
         </div>
     </div>
 
+    <section class="proxy-stats" aria-label="代理线路概览">
+        <article class="proxy-stat"><span>已配置线路</span><strong id="proxyTotal">0</strong><small>条代理线路</small></article>
+        <article class="proxy-stat proxy-stat-success"><span>当前可用</span><strong id="proxyEnabled">0</strong><small>条已启用线路</small></article>
+        <article class="proxy-stat proxy-stat-direct"><span>故障兜底</span><strong>DIRECT</strong><small>直连固定保留</small></article>
+    </section>
+
     <section class="proxy-panel">
         <div class="proxy-panel-heading"><div><h3>线路顺序</h3><span>每个聊天请求只消耗一个轮换位置，线路失败时继续尝试后续线路。</span></div><span class="proxy-count" id="proxyCount">0 条代理</span></div>
-        <div class="proxy-direct-line"><span class="proxy-line-mark direct"></span><strong>DIRECT</strong><span>直连</span><span class="proxy-direct-note">固定保留</span></div>
+        <div class="proxy-direct-line"><span class="proxy-order proxy-order-direct">D</span><div><strong>直连</strong><span>所有代理不可用时自动作为最终降级线路</span></div><span class="proxy-direct-note">FIXED FALLBACK</span></div>
         <div id="proxyRows" class="proxy-rows"></div>
         <div id="proxyEmpty" class="proxy-empty">还没有代理线路，当前聊天请求将全部直连。</div>
     </section>

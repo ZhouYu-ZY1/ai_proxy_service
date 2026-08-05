@@ -1,12 +1,14 @@
 import asyncio
+import json
 import logging
+import time
 from dataclasses import dataclass
 
 import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
 
-from core.config import BLOCKED_KEYWORDS, REQUEST_TIMEOUT
+from core.config import BLOCKED_KEYWORDS, REQUEST_TIMEOUT, STREAM_IDLE_TIMEOUT_SECONDS
 from core.config_manager import is_message_auto_switch_enabled, is_message_concurrent_enabled
 from core.forward.http_client import (
     RETRY_ATTEMPTS,
@@ -14,7 +16,9 @@ from core.forward.http_client import (
     _build_target_url,
     _json_bytes,
     _mask_key,
+    _next_stream_chunk,
     _retry_delay_seconds,
+    StreamIdleTimeout,
     get_http_client,
     stream_generator,
 )
@@ -61,6 +65,27 @@ def _contains_blocked_keyword(text: str) -> str | None:
     return None
 
 
+def _invalid_body_reason(response: httpx.Response) -> str | None:
+    """Return why a 2xx upstream body is unusable, or None when it looks valid.
+
+    上游偶发返回 200 但响应体为空/非 JSON，直接透传会让客户端报
+    "empty or malformed response"，这里提前识别以便重试或切换服务商。
+    """
+    body = response.content
+    if not body or not body.strip():
+        return "响应体为空"
+    content_type = response.headers.get("content-type", "")
+    if "json" not in content_type.lower():
+        return f"响应类型非 JSON（content-type={content_type or '缺失'}）"
+    try:
+        parsed = json.loads(body)
+    except ValueError as exc:
+        return f"响应体不是合法 JSON：{exc}"
+    if not isinstance(parsed, dict) or not parsed:
+        return "响应体 JSON 为空对象"
+    return None
+
+
 def _log_selected_provider(mode: str, stream: bool, config: dict, payload: dict):
     logger.info(
         "最终返回消息服务商：模式=%s，流式=%s，Slot=%s，服务商=%s，Base URL=%s，模型=%s",
@@ -96,6 +121,7 @@ async def _message_single_normal(
 
     last_response = None
     for attempt in range(1, retry_attempts + 1):
+        started_at = time.monotonic()
         try:
             response = await get_http_client(route).post(
                 target_url, content=_json_bytes(payload), headers=headers, timeout=timeout,
@@ -140,6 +166,32 @@ async def _message_single_normal(
             continue
 
         if response.status_code < 400:
+            elapsed = time.monotonic() - started_at
+            if elapsed > STREAM_IDLE_TIMEOUT_SECONDS and attempt < retry_attempts:
+                logger.warning(
+                    "消息 slot %s 非流式耗时 %.1fs 超过 %ds，重试 %d/%d",
+                    config.get("slot"), elapsed, STREAM_IDLE_TIMEOUT_SECONDS,
+                    attempt, retry_attempts,
+                )
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+
+            invalid_reason = _invalid_body_reason(response)
+            if invalid_reason:
+                logger.warning(
+                    "消息 slot %s 返回 %s 但%s，重试 %d/%d 响应体=%s",
+                    config.get("slot"), response.status_code, invalid_reason,
+                    attempt, retry_attempts, response.text[:500],
+                )
+                if attempt < retry_attempts:
+                    await asyncio.sleep(_retry_delay_seconds(attempt))
+                    continue
+                return NormalResult(
+                    response=response, blocked=True,
+                    slot=config.get("slot", 0), provider_id=config.get("provider_id", ""),
+                    base_url=base_url, model=payload.get("model", ""),
+                )
+
             blocked = _contains_blocked_keyword(response.text[:2000])
             if blocked:
                 logger.warning(
@@ -250,14 +302,22 @@ async def _message_single_stream_open(
             return StreamResult(None, None, upstream_status, config.get("slot", 0), config.get("provider_id", ""), base_url, payload.get("model", ""))
 
         first_chunks = []
-        first_text = ""
         stream_iter = response.aiter_bytes()
         try:
-            async for chunk in stream_iter:
-                first_chunks.append(chunk)
-                first_text += chunk.decode("utf-8", errors="ignore")
-                if len(first_text) >= 10:
-                    break
+            first_chunk = await _next_stream_chunk(stream_iter)
+        except StreamIdleTimeout:
+            await upstream_cm.__aexit__(None, None, None)
+            if attempt < retry_attempts:
+                logger.warning(
+                    "消息流式 slot %s 在 %d 秒内未收到上游数据，重试 %d/%d",
+                    config.get("slot"), STREAM_IDLE_TIMEOUT_SECONDS, attempt, retry_attempts,
+                )
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise HTTPException(
+                status_code=504,
+                detail=f"Upstream stream produced no data within {STREAM_IDLE_TIMEOUT_SECONDS} seconds",
+            )
         except httpx.TimeoutException as exc:
             await upstream_cm.__aexit__(None, None, None)
             if attempt < retry_attempts:
@@ -278,6 +338,20 @@ async def _message_single_stream_open(
                 await asyncio.sleep(_retry_delay_seconds(attempt))
                 continue
             raise HTTPException(status_code=502, detail=f"Upstream request failed: {exc}") from exc
+
+        if first_chunk is None:
+            await upstream_cm.__aexit__(None, None, None)
+            if attempt < retry_attempts:
+                logger.warning(
+                    "消息流式 slot %s 上游返回空流（200 后未产生任何数据即结束），重试 %d/%d",
+                    config.get("slot"), attempt, retry_attempts,
+                )
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise HTTPException(status_code=502, detail="Upstream stream closed without any data")
+        first_chunks.append(first_chunk)
+
+        first_text = b"".join(first_chunks).decode("utf-8", errors="ignore")
 
         blocked_kw = _contains_blocked_keyword(first_text)
         if blocked_kw:
@@ -356,6 +430,8 @@ async def _strategy_concurrent_normal(request, payloads, path, configs):
     if isinstance(last, HTTPException):
         raise last
     if hasattr(last, "status_code") and hasattr(last, "content"):
+        if last.status_code < 400 and _invalid_body_reason(last):
+            raise HTTPException(status_code=502, detail="Upstream returned an empty or malformed 200 response")
         return Response(
             content=last.content, status_code=last.status_code,
             media_type=getattr(last, "headers", {}).get("content-type", "application/json"),
@@ -381,6 +457,8 @@ async def _strategy_sequential_normal(request, payloads, path, configs):
         if auto_switch and i < len(configs) - 1:
             logger.warning("消息 slot %s 返回 %s，切换至备用", config.get("slot"), result.response.status_code)
             continue
+        if result.response.status_code < 400 and _invalid_body_reason(result.response):
+            raise HTTPException(status_code=502, detail="Upstream returned an empty or malformed 200 response")
         return Response(
             content=result.response.content, status_code=result.response.status_code,
             media_type=result.response.headers.get("content-type", "application/json"),

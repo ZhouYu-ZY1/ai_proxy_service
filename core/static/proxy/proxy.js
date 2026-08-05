@@ -29,6 +29,19 @@ function proxyField(index, field, value) {
         }
         renderProxyPage();
     }
+    if (field === "enabled") renderProxyPage();
+}
+
+function proxyTypeLabel(type) {
+    return {socks5: "SOCKS5", http: "HTTP", https: "HTTPS", url: "URL 网关"}[type] || String(type || "未知").toUpperCase();
+}
+
+function updateProxyOverview() {
+    const total = proxyConfig.length;
+    const enabled = proxyConfig.filter(proxy => proxy.enabled !== false).length;
+    document.getElementById("proxyCount").textContent = `${total} 条代理 · ${enabled} 条启用`;
+    document.getElementById("proxyTotal").textContent = total;
+    document.getElementById("proxyEnabled").textContent = enabled;
 }
 
 function proxyTypeOptions(type) {
@@ -65,14 +78,15 @@ function renderProxyFields(proxy, index) {
 function renderProxyPage() {
     const rows = document.getElementById("proxyRows");
     const empty = document.getElementById("proxyEmpty");
-    document.getElementById("proxyCount").textContent = `${proxyConfig.length} 条代理`;
+    updateProxyOverview();
     empty.style.display = proxyConfig.length ? "none" : "block";
     rows.innerHTML = proxyConfig.map((proxy, index) => `
-        <article class="proxy-row" data-index="${index}">
+        <article class="proxy-row ${proxy.enabled !== false ? "is-enabled" : "is-disabled"}" data-index="${index}">
             <div class="proxy-row-top">
-                <div class="proxy-order"><span class="proxy-line-mark"></span><strong>${index + 1}</strong></div>
-                <input class="proxy-name" value="${proxyEscape(proxy.name)}" placeholder="代理名称" aria-label="代理名称" onchange="proxyField(${index}, 'name', this.value)">
+                <div class="proxy-order">${index + 1}</div>
+                <div class="proxy-name-wrap"><input class="proxy-name" value="${proxyEscape(proxy.name)}" placeholder="代理名称" aria-label="代理名称" onchange="proxyField(${index}, 'name', this.value)"><span class="proxy-type-badge">${proxyTypeLabel(proxy.type)}</span></div>
                 <label class="proxy-enabled"><input type="checkbox" ${proxy.enabled !== false ? "checked" : ""} onchange="proxyField(${index}, 'enabled', this.checked)"><span>启用</span></label>
+                <span class="proxy-status ${proxy.enabled !== false ? "enabled" : "disabled"}"><i></i>${proxy.enabled !== false ? "已启用" : "已停用"}</span>
                 <div class="proxy-row-actions">
                     <button class="btn btn-ghost" type="button" title="上移" onclick="moveProxy(${index}, -1)" ${index === 0 ? "disabled" : ""}>↑</button>
                     <button class="btn btn-ghost" type="button" title="下移" onclick="moveProxy(${index}, 1)" ${index === proxyConfig.length - 1 ? "disabled" : ""}>↓</button>

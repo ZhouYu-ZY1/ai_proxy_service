@@ -1,5 +1,5 @@
 import logging
-from datetime import date
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -179,19 +179,30 @@ async def usage_stability(
     model: str = "all",
     status: str = "all",
     page: int = 1,
+    timezone_offset_minutes: int = 0,
 ):
     try:
-        start = date.fromisoformat(start_date) if start_date else date.today()
+        start = date.fromisoformat(start_date) if start_date else None
         end = date.fromisoformat(end_date) if end_date else date.today()
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="start_date and end_date must use YYYY-MM-DD") from exc
-    if start > end:
+    if start and start > end:
         raise HTTPException(status_code=422, detail="start_date must not be after end_date")
-    if (end - start).days > 366:
+    if start and (end - start).days > 366:
         raise HTTPException(status_code=422, detail="date range must not exceed 366 days")
+    if not -840 <= timezone_offset_minutes <= 840:
+        raise HTTPException(status_code=422, detail="timezone_offset_minutes must be between -840 and 840")
     if status not in {"all", "success", "failed"}:
         raise HTTPException(status_code=422, detail="status must be all, success, or failed")
-    return JSONResponse(content=await get_usage_stability(start.isoformat(), end.isoformat(), model, status, page))
+    client_timezone = timezone(timedelta(minutes=timezone_offset_minutes))
+    start_time = (
+        datetime.combine(start, datetime_time.min, tzinfo=client_timezone).astimezone(timezone.utc).isoformat()
+        if start else None
+    )
+    end_time = datetime.combine(
+        end + timedelta(days=1), datetime_time.min, tzinfo=client_timezone,
+    ).astimezone(timezone.utc).isoformat()
+    return JSONResponse(content=await get_usage_stability(start_time, end_time, model, status, page))
 
 
 @router.get("/api/model-map")
@@ -206,13 +217,18 @@ async def get_model_map_api(provider: str = None):
 @router.post("/api/model-map")
 async def update_model_map(request: Request, provider: str = None):
     new_map = await request.json()
-    if provider:
-        set_provider_model_map(provider, new_map)
-        logger.info("提供商 %s 的模型映射已更新: %s", provider, new_map)
-        return JSONResponse(content=get_provider_model_map(provider))
-    save_global_model_map(new_map)
-    logger.info("全局模型映射已更新: %s", new_map)
-    return JSONResponse(content=get_model_map())
+    try:
+        if provider:
+            saved_map = set_provider_model_map(provider, new_map)
+            logger.info("提供商 %s 的模型映射已更新: %s", provider, saved_map)
+            return JSONResponse(content=saved_map)
+        saved_map = save_global_model_map(new_map)
+        logger.info("全局模型映射已更新: %s", saved_map)
+        return JSONResponse(content=saved_map)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Provider '{provider}' not found") from exc
 
 
 @router.post("/api/model-map/reset")
@@ -231,9 +247,9 @@ async def reset_model_map(provider: str = None):
             for tier, model in ANTHROPIC_MODEL_MAP.items()
         },
     }
-    save_global_model_map(default_map)
-    logger.info("全局模型映射已重置为默认值: %s", default_map)
-    return JSONResponse(content=default_map)
+    saved_map = save_global_model_map(default_map)
+    logger.info("全局模型映射已重置为默认值: %s", saved_map)
+    return JSONResponse(content=saved_map)
 
 
 @router.get("/api/provider-models")
@@ -281,6 +297,130 @@ async def get_provider_models(provider: str):
     return JSONResponse(content={
         "openai_models": sorted(openai_models),
         "anthropic_models": sorted(anthropic_models),
+    })
+
+
+MODEL_TEST_TIMEOUT = 60.0
+MODEL_TEST_PROMPT = "hi"
+OPENAI_TEST_ENDPOINTS = {"/v1/chat/completions", "/v1/responses"}
+
+
+def _provider_active_key(provider_data: dict) -> str:
+    keys = provider_data.get("keys", [])
+    active_index = provider_data.get("active_key_index", 0)
+    if 0 <= active_index < len(keys):
+        entry = keys[active_index]
+        return entry["key"] if isinstance(entry, dict) else entry
+    return ""
+
+
+def _model_test_payload(api_type: str, endpoint: str, model: str) -> dict:
+    if api_type == "anthropic":
+        return {
+            "model": model,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": MODEL_TEST_PROMPT}],
+        }
+    if endpoint == "/v1/responses":
+        return {"model": model, "input": MODEL_TEST_PROMPT, "max_output_tokens": 16}
+    return {
+        "model": model,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": MODEL_TEST_PROMPT}],
+    }
+
+
+def _model_test_headers(api_type: str, api_key: str) -> dict:
+    if api_type == "anthropic":
+        return {
+            "content-type": "application/json",
+            "x-api-key": api_key,
+            "authorization": f"Bearer {api_key}",
+            "anthropic-version": "2023-06-01",
+        }
+    return {"content-type": "application/json", "authorization": f"Bearer {api_key}"}
+
+
+def _model_test_error_message(resp: httpx.Response) -> str:
+    """Extract a short readable error message from an upstream failure response."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return resp.text[:200].strip() or f"HTTP {resp.status_code}"
+    error = data.get("error") if isinstance(data, dict) else None
+    if isinstance(error, dict):
+        message = error.get("message") or error.get("type")
+        if message:
+            return str(message)[:200]
+    if isinstance(data, dict) and data.get("message"):
+        return str(data["message"])[:200]
+    return str(data)[:200]
+
+
+@router.post("/api/provider-models/test")
+async def test_provider_model(request: Request):
+    body = await request.json()
+    provider_id = str(body.get("provider") or "").strip()
+    model = str(body.get("model") or "").strip()
+    api_type = str(body.get("api_type") or "openai").strip().lower()
+    endpoint = str(body.get("endpoint") or "").strip()
+
+    if not provider_id or not model:
+        raise HTTPException(status_code=400, detail="provider 和 model 不能为空")
+    if api_type not in ("openai", "anthropic"):
+        raise HTTPException(status_code=400, detail="api_type must be openai or anthropic")
+    if api_type == "anthropic":
+        endpoint = "/v1/messages"
+    elif endpoint not in OPENAI_TEST_ENDPOINTS:
+        endpoint = "/v1/chat/completions"
+
+    provider_data = get_provider_by_id(provider_id)
+    if not provider_data:
+        raise HTTPException(status_code=404, detail=f"Provider '{provider_id}' not found")
+    api_key = _provider_active_key(provider_data)
+    if not api_key:
+        raise HTTPException(status_code=400, detail="该服务商未配置可用的 API Key")
+
+    url = provider_data.get("base_url", "").rstrip("/") + endpoint
+    payload = _model_test_payload(api_type, endpoint, model)
+    headers = _model_test_headers(api_type, api_key)
+
+    logger.info("开始测试服务商模型：%s / %s -> %s", provider_id, model, url)
+    started = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=MODEL_TEST_TIMEOUT) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+            # 部分推理模型不接受 max_tokens，改用 max_completion_tokens 重试一次。
+            if resp.status_code >= 400 and "max_tokens" in resp.text and "max_completion_tokens" in resp.text:
+                retry_payload = {k: v for k, v in payload.items() if k != "max_tokens"}
+                retry_payload["max_completion_tokens"] = 16
+                resp = await client.post(url, json=retry_payload, headers=headers)
+    except httpx.TimeoutException:
+        elapsed = round((time.perf_counter() - started) * 1000)
+        logger.warning("模型测试超时：%s / %s，耗时=%dms", provider_id, model, elapsed)
+        return JSONResponse(content={"ok": False, "latency_ms": elapsed, "message": f"请求超时（{int(MODEL_TEST_TIMEOUT)}s）"})
+    except Exception as exc:
+        elapsed = round((time.perf_counter() - started) * 1000)
+        logger.warning("模型测试失败：%s / %s，异常=%s", provider_id, model, repr(exc))
+        return JSONResponse(content={"ok": False, "latency_ms": elapsed, "message": f"无法连接服务商：{exc}"[:200]})
+
+    elapsed = round((time.perf_counter() - started) * 1000)
+    if resp.status_code >= 400:
+        message = _model_test_error_message(resp)
+        logger.warning("模型测试返回 %d：%s / %s，耗时=%dms，%s", resp.status_code, provider_id, model, elapsed, message)
+        return JSONResponse(content={
+            "ok": False,
+            "status_code": resp.status_code,
+            "latency_ms": elapsed,
+            "message": f"HTTP {resp.status_code}：{message}",
+        })
+
+    logger.info("模型测试成功：%s / %s，耗时=%dms", provider_id, model, elapsed)
+    return JSONResponse(content={
+        "ok": True,
+        "status_code": resp.status_code,
+        "latency_ms": elapsed,
+        "message": f"可用（{elapsed}ms）",
     })
 
 

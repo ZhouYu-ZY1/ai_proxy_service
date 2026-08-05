@@ -16,10 +16,38 @@ from core.routes.proxy import router as proxy_router
 from core.storage import DATABASE_PATH, initialize_storage
 from core.usage_stats import record_request_audit
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
+class StreamProgressHandler(logging.StreamHandler):
+    """在交互式终端中原地刷新流式 token 进度。"""
+
+    def __init__(self):
+        super().__init__()
+        self._active_request_id: str | None = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            is_progress = getattr(record, "stream_progress", False)
+            request_id = getattr(record, "stream_progress_request_id", None)
+
+            if is_progress and self.stream.isatty():
+                if self._active_request_id not in (None, request_id):
+                    self.stream.write("\n")
+                self.stream.write("\r\033[2K" + self.format(record))
+                self.flush()
+                self._active_request_id = request_id
+                return
+
+            if self._active_request_id is not None:
+                self.stream.write("\n")
+                self._active_request_id = None
+
+            super().emit(record)
+        except Exception:
+            self.handleError(record)
+
+
+console_handler = StreamProgressHandler()
+console_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+logging.basicConfig(level=logging.INFO, handlers=[console_handler])
 logger = logging.getLogger("ai_proxy_service")
 
 
@@ -48,10 +76,12 @@ async def audit_proxy_request(request, call_next):
         return await call_next(request)
 
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    request.state.audit_request_id = request_id
     request.state.audit_model = "unknown"
     started = time.perf_counter()
     request.state.audit_started_at = started
     request.state.audit_first_token_latency_ms = None
+    request.state.audit_token_count = 0
     try:
         response = await call_next(request)
     except HTTPException as exc:
@@ -87,6 +117,7 @@ async def audit_proxy_request(request, call_next):
                 request_id=request_id, model=getattr(request.state, "audit_model", "unknown"),
                 status_code=status_code, total_latency_ms=round((time.perf_counter() - started) * 1000),
                 first_token_latency_ms=getattr(request.state, "audit_first_token_latency_ms", None),
+                token_count=getattr(request.state, "audit_token_count", 0),
                 error_summary=error_summary,
             )
 

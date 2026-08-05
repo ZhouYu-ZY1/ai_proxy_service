@@ -166,12 +166,36 @@ function getModelValue(prefix, type, tier) {
     return select.value;
 }
 
+function getOtherModelMode(type) {
+    return document.getElementById(`modal-other-mode-${type}`)?.value || "passthrough";
+}
+
+function getOtherModelRule(type) {
+    return {
+        mode: getOtherModelMode(type),
+        model: getModelValue("modal", type, "other"),
+    };
+}
+
+function onOtherModelModeChange(type) {
+    const target = document.getElementById(`modal-other-target-${type}`);
+    if (target) {
+        target.classList.toggle("show", getOtherModelMode(type) === "override");
+    }
+}
+
 function renderModelMapForProvider(modelMap, prefix) {
     [["openai", OPENAI_MODELS], ["anthropic", ANTHROPIC_MODELS]].forEach(([type]) => {
         ["low", "medium", "high"].forEach(tier => {
             const current = (modelMap[type] || {})[tier] || "";
             buildModelOptions(prefix, type, tier, current);
         });
+
+        const other = (modelMap[type] || {}).other || {};
+        const modeEl = document.getElementById(`${prefix}-other-mode-${type}`);
+        if (modeEl) modeEl.value = other.mode === "override" ? "override" : "passthrough";
+        buildModelOptions(prefix, type, "other", other.model || "");
+        onOtherModelModeChange(type);
     });
 }
 
@@ -526,7 +550,7 @@ async function showProviderModelMapModal(providerId) {
     document.getElementById("providerModelMapModalTitle").textContent = `${provider.name} - 模型映射配置`;
 
     [["openai", OPENAI_MODELS], ["anthropic", ANTHROPIC_MODELS]].forEach(([type]) => {
-        ["low", "medium", "high"].forEach(tier => {
+        ["low", "medium", "high", "other"].forEach(tier => {
             const comboEl = document.getElementById(`modal-combo-${type}-${tier}`);
             if (comboEl) {
                 comboEl.querySelector("select").value = "";
@@ -534,6 +558,9 @@ async function showProviderModelMapModal(providerId) {
                 comboEl.querySelector("input").classList.remove("show");
             }
         });
+        const modeEl = document.getElementById(`modal-other-mode-${type}`);
+        if (modeEl) modeEl.value = "passthrough";
+        onOtherModelModeChange(type);
     });
 
     document.getElementById("providerModelMapModal").classList.add("show");
@@ -557,20 +584,31 @@ async function saveProviderModelMap() {
             low: getModelValue("modal", "openai", "low"),
             medium: getModelValue("modal", "openai", "medium"),
             high: getModelValue("modal", "openai", "high"),
+            other: getOtherModelRule("openai"),
         },
         anthropic: {
             low: getModelValue("modal", "anthropic", "low"),
             medium: getModelValue("modal", "anthropic", "medium"),
             high: getModelValue("modal", "anthropic", "high"),
+            other: getOtherModelRule("anthropic"),
         },
     };
+    for (const type of ["openai", "anthropic"]) {
+        if (newMap[type].other.mode === "override" && !newMap[type].other.model) {
+            showToast(`${type === "openai" ? "OpenAI" : "Anthropic"} 选择统一使用指定模型时，必须填写目标模型`, "error");
+            return;
+        }
+    }
     try {
         const resp = await fetch(apiUrl(`/model-map?provider=${encodeURIComponent(editingModelMapProviderId)}`), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(newMap),
         });
-        if (!resp.ok) throw new Error(await resp.text());
+        if (!resp.ok) {
+            const error = await resp.json().catch(() => ({}));
+            throw new Error(error.detail || resp.statusText);
+        }
         const data = await resp.json();
         const provider = configData?.providers?.find(p => p.id === editingModelMapProviderId);
         if (provider) {
@@ -612,7 +650,7 @@ async function doFetchProviderModels() {
     fetchedProviderModels.anthropic = data.anthropic_models || [];
 
     ["openai", "anthropic"].forEach(type => {
-        ["low", "medium", "high"].forEach(tier => {
+        ["low", "medium", "high", "other"].forEach(tier => {
             const current = getModelValue("modal", type, tier);
             buildModelOptions("modal", type, tier, current, true);
         });
@@ -634,6 +672,240 @@ async function fetchProviderModels() {
     } finally {
         btn.disabled = false;
         btn.textContent = "⬇ 获取服务商模型";
+    }
+}
+
+// ==================== 模型可用性测试 ====================
+
+const TIER_LABELS = { low: "Low", medium: "Medium", high: "High", other: "其他模型目标" };
+const BATCH_TEST_CONCURRENCY = 3;
+let batchTestRunning = false;
+
+function escapeModelText(text) {
+    return String(text).replace(/[&<>"']/g, ch => (
+        { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]
+    ));
+}
+
+function getOpenaiTestEndpoint() {
+    return document.getElementById("modelTestEndpoint")?.value || "/v1/chat/completions";
+}
+
+function onModelTestEndpointChange() {
+    const batchSelect = document.getElementById("batchTestEndpoint");
+    if (batchSelect) batchSelect.value = getOpenaiTestEndpoint();
+}
+
+async function requestModelTest(type, model) {
+    const resp = await fetch(apiUrl("/provider-models/test"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            provider: editingModelMapProviderId,
+            model,
+            api_type: type,
+            endpoint: type === "openai" ? getOpenaiTestEndpoint() : "/v1/messages",
+        }),
+    });
+    if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.detail || resp.statusText);
+    }
+    return await resp.json();
+}
+
+async function testTierModel(type, tier) {
+    if (!editingModelMapProviderId) return;
+    const model = getModelValue("modal", type, tier);
+    if (!model) {
+        showToast(`${TIER_LABELS[tier]} 未配置模型`, "error");
+        return;
+    }
+    const btn = document.getElementById(`tier-test-${type}-${tier}`);
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = "测试中";
+    }
+    try {
+        const result = await requestModelTest(type, model);
+        showToast(`${model}：${result.message}`, result.ok ? "success" : "error");
+    } catch (e) {
+        showToast(`${model} 测试失败：${e.message}`, "error");
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = "测试";
+        }
+    }
+}
+
+function collectBatchTestModels() {
+    const groups = [
+        { type: "openai", title: "⚫ OpenAI 兼容", endpoint: getOpenaiTestEndpoint() },
+        { type: "anthropic", title: "🟠 Anthropic 兼容", endpoint: "/v1/messages" },
+    ];
+    return groups.map(group => {
+        const seen = new Set();
+        const models = [];
+        // 已配置的映射模型排在前面，其余为已获取的服务商模型。
+        const tiers = ["high", "medium", "low"];
+        if (getOtherModelMode(group.type) === "override") tiers.push("other");
+        tiers.forEach(tier => {
+            const model = getModelValue("modal", group.type, tier);
+            if (model && !seen.has(model)) {
+                seen.add(model);
+                models.push({ model, tierLabel: TIER_LABELS[tier] });
+            }
+        });
+        (fetchedProviderModels[group.type] || []).forEach(model => {
+            if (!seen.has(model)) {
+                seen.add(model);
+                models.push({ model, tierLabel: "" });
+            }
+        });
+        return { ...group, models };
+    }).filter(group => group.models.length > 0);
+}
+
+function showBatchModelTestModal() {
+    if (!editingModelMapProviderId) return;
+    const provider = configData?.providers?.find(p => p.id === editingModelMapProviderId);
+    document.getElementById("batchModelTestTitle").textContent =
+        `批量测试模型${provider ? " - " + provider.name : ""}`;
+    document.getElementById("batchTestEndpoint").value = getOpenaiTestEndpoint();
+
+    const groups = collectBatchTestModels();
+    const list = document.getElementById("batchTestModelList");
+    if (groups.length === 0) {
+        list.innerHTML = '<div class="test-empty">暂无可测试模型，请先配置映射或点击「获取服务商模型」</div>';
+    } else {
+        list.innerHTML = groups.map(group => `
+            <section class="test-group">
+                <div class="test-group-title">
+                    ${group.title}
+                    <span class="test-protocol" data-type="${group.type}">${group.endpoint}</span>
+                    <span class="test-group-count">${group.models.length} 个模型</span>
+                </div>
+                ${group.models.map(item => `
+                    <div class="test-model-row" data-type="${group.type}" data-model="${escapeModelText(item.model)}">
+                        <input class="test-model-check" type="checkbox" checked onchange="updateBatchTestCount()">
+                        <span class="test-model-name" title="${escapeModelText(item.model)}">${escapeModelText(item.model)}${item.tierLabel ? `<span class="test-tier-tag">${item.tierLabel}</span>` : ""}</span>
+                        <span class="test-status">未测试</span>
+                        <button class="btn btn-outline test-one" onclick="testOneBatchRow(this)">测试</button>
+                    </div>
+                `).join("")}
+            </section>
+        `).join("");
+    }
+    document.getElementById("batchTestSelectAll").checked = true;
+    document.getElementById("batchTestSummary").textContent = "请选择模型后开始测试";
+    updateBatchTestCount();
+    document.getElementById("batchModelTestModal").classList.add("show");
+}
+
+function onBatchTestEndpointChange() {
+    const endpoint = document.getElementById("batchTestEndpoint").value;
+    const mainSelect = document.getElementById("modelTestEndpoint");
+    if (mainSelect) mainSelect.value = endpoint;
+    document.querySelectorAll('.test-protocol[data-type="openai"]').forEach(el => {
+        el.textContent = endpoint;
+    });
+}
+
+function batchTestRows() {
+    return [...document.querySelectorAll("#batchTestModelList .test-model-row")];
+}
+
+function updateBatchTestCount() {
+    const checks = [...document.querySelectorAll("#batchTestModelList .test-model-check")];
+    const selected = checks.filter(c => c.checked).length;
+    document.getElementById("batchTestSelectedCount").textContent = `已选择 ${selected} 个模型`;
+    const selectAll = document.getElementById("batchTestSelectAll");
+    selectAll.checked = checks.length > 0 && selected === checks.length;
+    selectAll.indeterminate = selected > 0 && selected < checks.length;
+}
+
+function toggleAllBatchTestModels(checked) {
+    document.querySelectorAll("#batchTestModelList .test-model-check").forEach(c => { c.checked = checked; });
+    updateBatchTestCount();
+}
+
+function clearBatchTestResults() {
+    document.querySelectorAll("#batchTestModelList .test-status").forEach(el => {
+        el.textContent = "未测试";
+        el.className = "test-status";
+        el.removeAttribute("title");
+    });
+    document.getElementById("batchTestSummary").textContent = "请选择模型后开始测试";
+}
+
+function setBatchTestStatus(row, text, state, title = "") {
+    const status = row.querySelector(".test-status");
+    status.textContent = text;
+    status.className = `test-status${state ? " " + state : ""}`;
+    if (title) {
+        status.title = title;
+    } else {
+        status.removeAttribute("title");
+    }
+}
+
+async function testBatchRow(row) {
+    const button = row.querySelector(".test-one");
+    setBatchTestStatus(row, "测试中…", "testing");
+    if (button) button.disabled = true;
+    try {
+        const result = await requestModelTest(row.dataset.type, row.dataset.model);
+        setBatchTestStatus(row, result.message, result.ok ? "success" : "failed", result.message);
+        return result.ok;
+    } catch (e) {
+        setBatchTestStatus(row, `失败：${e.message}`, "failed", e.message);
+        return false;
+    } finally {
+        if (button) button.disabled = false;
+    }
+}
+
+async function testOneBatchRow(button) {
+    await testBatchRow(button.closest(".test-model-row"));
+    updateBatchTestSummary();
+}
+
+function updateBatchTestSummary() {
+    const success = document.querySelectorAll("#batchTestModelList .test-status.success").length;
+    const failed = document.querySelectorAll("#batchTestModelList .test-status.failed").length;
+    document.getElementById("batchTestSummary").textContent = `测试结果：${success} 个可用，${failed} 个失败`;
+}
+
+async function runBatchModelTest() {
+    if (batchTestRunning) return;
+    const selected = batchTestRows().filter(row => row.querySelector(".test-model-check").checked);
+    if (selected.length === 0) {
+        document.getElementById("batchTestSummary").textContent = "请至少选择一个模型";
+        return;
+    }
+    const btn = document.getElementById("batchTestRunBtn");
+    batchTestRunning = true;
+    btn.disabled = true;
+    btn.textContent = "批量测试中…";
+
+    let cursor = 0;
+    let done = 0;
+    const workers = Array.from({ length: Math.min(BATCH_TEST_CONCURRENCY, selected.length) }, async () => {
+        while (cursor < selected.length) {
+            const row = selected[cursor++];
+            await testBatchRow(row);
+            done++;
+            btn.textContent = `批量测试中… ${done}/${selected.length}`;
+        }
+    });
+    try {
+        await Promise.all(workers);
+    } finally {
+        batchTestRunning = false;
+        btn.disabled = false;
+        btn.textContent = "测试已选模型";
+        updateBatchTestSummary();
     }
 }
 
@@ -1059,7 +1331,8 @@ function closeModal(id) {
     document.getElementById(id).classList.remove("show");
 }
 
-document.querySelectorAll(".modal-overlay").forEach(overlay => {
+// 带 data-static 的弹框（表单类）不响应遮罩点击，避免输入时误触关闭
+document.querySelectorAll(".modal-overlay:not([data-static])").forEach(overlay => {
     overlay.addEventListener("click", (e) => {
         if (e.target === overlay) overlay.classList.remove("show");
     });

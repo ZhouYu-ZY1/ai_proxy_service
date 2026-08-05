@@ -11,7 +11,7 @@
 <section class="stability-section" aria-labelledby="stabilityTitle">
     <div class="stability-heading"><div><div class="section-title" id="stabilityTitle">请求稳定性</div><p>基于代理服务实际请求记录，按模型与结果查看调用健康度。</p></div></div>
     <div class="stability-filters">
-        <label>时间范围<select id="stabilityRange"><option value="1">最近 24 小时</option><option value="7" selected>最近 7 天</option><option value="30">最近 30 天</option></select></label>
+        <label>时间范围<select id="stabilityRange"><option value="today">今日</option><option value="3">最近 3 天</option><option value="7" selected>最近 7 天</option><option value="15">最近 15 天</option><option value="30">最近 30 天</option><option value="all">全部时间</option></select></label>
         <label>开始日期<input id="stabilityStart" type="date"></label>
         <label>结束日期<input id="stabilityEnd" type="date"></label>
         <label>模型<select id="stabilityModel"><option value="all">全部模型</option></select></label>
@@ -26,8 +26,8 @@
         <article class="stability-metric"><span>失败请求</span><strong id="stabilityFails">-</strong><small class="metric-warning" id="stabilityFailHint">-</small></article>
     </div>
     <div class="stability-dashboard">
-        <article class="stability-panel"><div class="panel-heading"><div><h3>请求趋势</h3><span id="stabilityChartLabel">按天汇总</span></div><div class="chart-legend"><span><i class="request-dot"></i>请求量</span><span><i class="success-dot"></i>成功率</span></div></div><div class="trend-chart"><svg id="stabilityChart" viewBox="0 0 720 260" preserveAspectRatio="none" role="img" aria-label="请求趋势图"></svg></div></article>
-        <article class="stability-panel"><div class="panel-heading"><div><h3>模型表现</h3><span>点击模型可快速筛选</span></div></div><div id="stabilityModels"></div></article>
+        <article class="stability-panel"><div class="panel-heading"><div><h3>请求趋势</h3><span id="stabilityChartLabel">按小时汇总</span></div><div class="chart-legend"><span><i class="request-dot"></i>请求量</span><span><i class="success-dot"></i>成功率</span></div></div><div class="trend-chart"><svg id="stabilityChart" viewBox="0 0 720 260" preserveAspectRatio="none" role="img" aria-label="请求趋势图"></svg></div></article>
+        <article class="stability-panel"><div class="panel-heading"><div><h3>模型表现</h3><span>点击模型可快速筛选</span></div></div><div id="stabilityModels"></div><div class="stability-pagination" id="stabilityModelsPagination" hidden><button class="btn btn-outline" id="stabilityModelsPrev" type="button">上一页</button><span id="stabilityModelsPageInfo">第 1 / 1 页</span><button class="btn btn-outline" id="stabilityModelsNext" type="button">下一页</button></div></article>
     </div>
     <article class="stability-panel error-panel"><div class="panel-heading"><div><h3>请求明细</h3><span id="stabilityErrorCaption">显示最近请求</span></div></div><div class="stability-table-wrap"><table><thead><tr><th>时间</th><th>模型</th><th>状态码</th><th>首字</th><th>总耗时</th><th>请求 ID</th><th>错误摘要</th></tr></thead><tbody id="stabilityErrorRows"></tbody></table></div><div class="stability-pagination"><button class="btn btn-outline" id="stabilityPrev" type="button">上一页</button><span id="stabilityPageInfo">第 1 / 1 页</span><button class="btn btn-outline" id="stabilityNext" type="button">下一页</button></div></article>
 </section>

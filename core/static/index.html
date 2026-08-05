@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
@@ -86,7 +86,7 @@
     </div>
 
     <!-- 添加/编辑 Provider Modal -->
-    <div class="modal-overlay" id="providerModal">
+    <div class="modal-overlay" id="providerModal" data-static>
         <div class="modal">
             <h2 id="providerModalTitle">添加服务商</h2>
             <div class="form-group">
@@ -130,7 +130,7 @@
     </div>
 
     <!-- 提供商模型映射 Modal -->
-    <div class="modal-overlay" id="providerModelMapModal">
+    <div class="modal-overlay" id="providerModelMapModal" data-static>
         <div class="modal modal-lg">
             <h2 id="providerModelMapModalTitle">模型映射配置</h2>
             <div class="model-map-card" style="margin-bottom:0;border:1px solid var(--border-color);box-shadow:none;">
@@ -143,6 +143,7 @@
                                 <select onchange="onModalModelSelectChange(this, 'openai', 'high')"></select>
                                 <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'openai', 'high')">
                             </div>
+                            <button class="btn btn-outline tier-test-btn" id="tier-test-openai-high" onclick="testTierModel('openai', 'high')">测试</button>
                         </div>
                         <div class="model-map-row">
                             <span class="tier-label">Medium</span>
@@ -150,12 +151,32 @@
                                 <select onchange="onModalModelSelectChange(this, 'openai', 'medium')"></select>
                                 <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'openai', 'medium')">
                             </div>
+                            <button class="btn btn-outline tier-test-btn" id="tier-test-openai-medium" onclick="testTierModel('openai', 'medium')">测试</button>
                         </div>
                         <div class="model-map-row">
                             <span class="tier-label">Low</span>
                             <div class="model-combo" id="modal-combo-openai-low">
                                 <select onchange="onModalModelSelectChange(this, 'openai', 'low')"></select>
                                 <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'openai', 'low')">
+                            </div>
+                            <button class="btn btn-outline tier-test-btn" id="tier-test-openai-low" onclick="testTierModel('openai', 'low')">测试</button>
+                        </div>
+                        <div class="other-model-settings">
+                            <div class="other-model-title">其他模型</div>
+                            <label class="other-model-mode">
+                                <span>处理方式</span>
+                                <select id="modal-other-mode-openai" onchange="onOtherModelModeChange('openai')">
+                                    <option value="passthrough">保持请求模型</option>
+                                    <option value="override">统一使用指定模型</option>
+                                </select>
+                            </label>
+                            <div class="model-map-row other-model-target" id="modal-other-target-openai">
+                                <span class="tier-label">目标</span>
+                                <div class="model-combo" id="modal-combo-openai-other">
+                                    <select onchange="onModalModelSelectChange(this, 'openai', 'other')"></select>
+                                    <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'openai', 'other')">
+                                </div>
+                                <button class="btn btn-outline tier-test-btn" id="tier-test-openai-other" onclick="testTierModel('openai', 'other')">测试</button>
                             </div>
                         </div>
                     </div>
@@ -167,6 +188,7 @@
                                 <select onchange="onModalModelSelectChange(this, 'anthropic', 'high')"></select>
                                 <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'anthropic', 'high')">
                             </div>
+                            <button class="btn btn-outline tier-test-btn" id="tier-test-anthropic-high" onclick="testTierModel('anthropic', 'high')">测试</button>
                         </div>
                         <div class="model-map-row">
                             <span class="tier-label">Medium</span>
@@ -174,6 +196,7 @@
                                 <select onchange="onModalModelSelectChange(this, 'anthropic', 'medium')"></select>
                                 <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'anthropic', 'medium')">
                             </div>
+                            <button class="btn btn-outline tier-test-btn" id="tier-test-anthropic-medium" onclick="testTierModel('anthropic', 'medium')">测试</button>
                         </div>
                         <div class="model-map-row">
                             <span class="tier-label">Low</span>
@@ -181,13 +204,40 @@
                                 <select onchange="onModalModelSelectChange(this, 'anthropic', 'low')"></select>
                                 <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'anthropic', 'low')">
                             </div>
+                            <button class="btn btn-outline tier-test-btn" id="tier-test-anthropic-low" onclick="testTierModel('anthropic', 'low')">测试</button>
+                        </div>
+                        <div class="other-model-settings">
+                            <div class="other-model-title">其他模型</div>
+                            <label class="other-model-mode">
+                                <span>处理方式</span>
+                                <select id="modal-other-mode-anthropic" onchange="onOtherModelModeChange('anthropic')">
+                                    <option value="passthrough">保持请求模型</option>
+                                    <option value="override">统一使用指定模型</option>
+                                </select>
+                            </label>
+                            <div class="model-map-row other-model-target" id="modal-other-target-anthropic">
+                                <span class="tier-label">目标</span>
+                                <div class="model-combo" id="modal-combo-anthropic-other">
+                                    <select onchange="onModalModelSelectChange(this, 'anthropic', 'other')"></select>
+                                    <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'anthropic', 'other')">
+                                </div>
+                                <button class="btn btn-outline tier-test-btn" id="tier-test-anthropic-other" onclick="testTierModel('anthropic', 'other')">测试</button>
+                            </div>
                         </div>
                     </div>
                 </div>
                 <div class="model-map-actions">
+                    <label class="model-test-endpoint">
+                        <span>OpenAI 测试接口</span>
+                        <select id="modelTestEndpoint" onchange="onModelTestEndpointChange()">
+                            <option value="/v1/chat/completions">Chat</option>
+                            <option value="/v1/responses">Response</option>
+                        </select>
+                    </label>
                     <button class="btn btn-primary" onclick="saveProviderModelMap()">✓ 保存</button>
                     <button class="btn btn-outline" onclick="resetProviderModelMap()">↺ 重置为全局默认</button>
                     <button class="btn btn-outline" id="fetchProviderModelsBtn" onclick="fetchProviderModels()">⬇ 获取服务商模型</button>
+                    <button class="btn btn-outline" onclick="showBatchModelTestModal()">⚡ 批量测试模型</button>
                 </div>
             </div>
             <div style="font-size:11px;color:var(--text-muted);margin-top:8px;text-align:center;">
@@ -199,8 +249,41 @@
         </div>
     </div>
 
+    <!-- 批量模型测试 Modal -->
+    <div class="modal-overlay" id="batchModelTestModal">
+        <div class="modal modal-test">
+            <div class="test-modal-header">
+                <h2 id="batchModelTestTitle">批量测试服务商模型</h2>
+                <button class="test-close" onclick="closeModal('batchModelTestModal')" aria-label="关闭">×</button>
+            </div>
+            <div class="test-settings">
+                <span class="test-settings-label">OpenAI 测试接口</span>
+                <select id="batchTestEndpoint" onchange="onBatchTestEndpointChange()">
+                    <option value="/v1/chat/completions">Chat</option>
+                    <option value="/v1/responses">Response</option>
+                </select>
+                <span class="test-hint">仅影响本次测试，不保存配置</span>
+            </div>
+            <div class="test-toolbar">
+                <label class="test-check-label">
+                    <input type="checkbox" id="batchTestSelectAll" checked onchange="toggleAllBatchTestModels(this.checked)"> 全选模型
+                </label>
+                <span class="test-count" id="batchTestSelectedCount">已选择 0 个模型</span>
+                <button class="btn btn-outline" onclick="clearBatchTestResults()">清除结果</button>
+            </div>
+            <div class="test-model-list" id="batchTestModelList"></div>
+            <div class="test-modal-footer">
+                <span class="test-summary" id="batchTestSummary">请选择模型后开始测试</span>
+                <div class="test-footer-actions">
+                    <button class="btn btn-outline" onclick="closeModal('batchModelTestModal')">取消</button>
+                    <button class="btn btn-primary" id="batchTestRunBtn" onclick="runBatchModelTest()">测试已选模型</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- 添加 Key Modal -->
-    <div class="modal-overlay" id="keyModal">
+    <div class="modal-overlay" id="keyModal" data-static>
         <div class="modal">
             <h2>添加 API Key</h2>
             <div class="form-group">

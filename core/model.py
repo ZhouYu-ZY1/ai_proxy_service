@@ -1,6 +1,26 @@
 from core.config_manager import get_provider_model_map, get_active_provider
 
 
+def _resolve_model(request_model, model_map: dict, prefix: str, override_model: str = None):
+    if override_model:
+        return override_model
+
+    tier = None
+    if isinstance(request_model, str) and request_model.startswith(prefix):
+        candidate = request_model.removeprefix(prefix)
+        if candidate in {"low", "medium", "high"}:
+            tier = candidate
+    if tier:
+        return model_map.get(tier, request_model)
+
+    other = model_map.get("other")
+    if isinstance(other, dict) and other.get("mode") == "override":
+        target = other.get("model")
+        if isinstance(target, str) and target.strip():
+            return target.strip()
+    return request_model
+
+
 def prepare_openai_body(body: dict, provider: dict = None, override_model: str = None) -> tuple[dict, str]:
     payload = {**body}
     request_model = payload.get("model")
@@ -8,8 +28,7 @@ def prepare_openai_body(body: dict, provider: dict = None, override_model: str =
     provider_id = provider["id"] if provider else None
     model_map = get_provider_model_map(provider_id)
     openai_map = model_map.get("openai", {})
-    level = request_model.replace("openai-", "") if request_model and request_model.startswith("openai-") else None
-    target_model = override_model or (openai_map.get(level, request_model) if level else request_model)
+    target_model = _resolve_model(request_model, openai_map, "openai-", override_model)
     if not target_model:
         raise ValueError(f"OpenAI 兼容接口不支持模型: {request_model}")
     payload["model"] = target_model
@@ -23,8 +42,7 @@ def prepare_anthropic_body(body: dict, process_system_prompt: bool = False, prov
     provider_id = provider["id"] if provider else None
     model_map = get_provider_model_map(provider_id)
     anthropic_map = model_map.get("anthropic", {})
-    level = request_model.replace("claude-", "") if request_model and request_model.startswith("claude-") else None
-    target_model = override_model or (anthropic_map.get(level, request_model) if level else request_model)
+    target_model = _resolve_model(request_model, anthropic_map, "claude-", override_model)
     if not target_model:
         raise ValueError(f"Anthropic 兼容接口不支持模型: {request_model}")
 

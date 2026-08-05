@@ -3,6 +3,9 @@ from core.storage import CONFIG_JSON_PATH, load_config, save_config
 
 CONFIG_DATA_PATH = str(CONFIG_JSON_PATH)
 
+MODEL_MAP_TYPES = ("openai", "anthropic")
+OTHER_MODEL_MODES = {"passthrough", "override"}
+
 
 def load_config_data() -> dict:
     return load_config()
@@ -12,6 +15,57 @@ def save_config_data(data: dict):
     save_config(data)
 
 
+def normalize_model_map(model_map: dict | None) -> dict:
+    """Return a runtime-safe model map while preserving existing fields."""
+    normalized = dict(model_map) if isinstance(model_map, dict) else {}
+    for api_type in MODEL_MAP_TYPES:
+        raw_section = normalized.get(api_type)
+        section = dict(raw_section) if isinstance(raw_section, dict) else {}
+        raw_other = section.get("other")
+
+        if isinstance(raw_other, dict):
+            mode = raw_other.get("mode", "passthrough")
+            raw_model = raw_other.get("model", "")
+            model = raw_model.strip() if isinstance(raw_model, str) else ""
+        else:
+            mode = "passthrough"
+            model = ""
+
+        if mode not in OTHER_MODEL_MODES or (mode == "override" and not model):
+            mode = "passthrough"
+
+        section["other"] = {"mode": mode, "model": model}
+        normalized[api_type] = section
+    return normalized
+
+
+def validate_model_map(model_map: dict) -> dict:
+    """Validate an admin-submitted model map and return its normalized form."""
+    if not isinstance(model_map, dict):
+        raise ValueError("模型映射必须是对象")
+
+    for api_type in MODEL_MAP_TYPES:
+        section = model_map.get(api_type, {})
+        if not isinstance(section, dict):
+            raise ValueError(f"{api_type} 模型映射必须是对象")
+        other = section.get("other")
+        if other is None:
+            continue
+        if not isinstance(other, dict):
+            raise ValueError(f"{api_type} 的其他模型配置必须是对象")
+
+        mode = other.get("mode", "passthrough")
+        if mode not in OTHER_MODEL_MODES:
+            raise ValueError(f"{api_type} 的其他模型处理方式无效")
+        model = other.get("model", "")
+        if not isinstance(model, str):
+            raise ValueError(f"{api_type} 的指定模型必须是字符串")
+        if mode == "override" and not model.strip():
+            raise ValueError(f"{api_type} 选择统一使用指定模型时，必须填写目标模型")
+
+    return normalize_model_map(model_map)
+
+
 def get_model_map(data: dict = None) -> dict:
     if data is None:
         data = load_config_data()
@@ -19,7 +73,7 @@ def get_model_map(data: dict = None) -> dict:
         "openai": {"low": "", "medium": "", "high": ""},
         "anthropic": {"low": "", "medium": "", "high": ""},
     }
-    return data.get("model_map", default)
+    return normalize_model_map(data.get("model_map") or default)
 
 
 def get_provider_model_map(provider_id: str = None) -> dict:
@@ -43,28 +97,34 @@ def get_provider_model_map(provider_id: str = None) -> dict:
     if provider_id:
         provider = get_provider_by_id(provider_id, data)
         if provider and provider.get("model_map"):
-            return provider["model_map"]
+            return normalize_model_map(provider["model_map"])
 
     global_map = data.get("model_map")
     if global_map:
-        return global_map
+        return normalize_model_map(global_map)
 
-    return default
+    return normalize_model_map(default)
 
 
 def set_provider_model_map(provider_id: str, model_map: dict):
+    normalized = validate_model_map(model_map)
     data = load_config_data()
     for provider in data.get("providers", []):
         if provider["id"] == provider_id:
-            provider["model_map"] = model_map
+            provider["model_map"] = normalized
             break
+    else:
+        raise KeyError(provider_id)
     save_config_data(data)
+    return normalized
 
 
 def save_global_model_map(model_map: dict):
+    normalized = validate_model_map(model_map)
     data = load_config_data()
-    data["model_map"] = model_map
+    data["model_map"] = normalized
     save_config_data(data)
+    return normalized
 
 
 def reset_provider_model_map(provider_id: str):
