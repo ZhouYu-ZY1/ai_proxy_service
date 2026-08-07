@@ -240,6 +240,9 @@ function render() {
     const autoSwitchToggle = document.getElementById("msgAutoSwitchToggle");
     if (autoSwitchToggle) autoSwitchToggle.checked = configData.message_auto_switch_enabled !== false;
 
+    const nonStreamToggle = document.getElementById("msgNonStreamToggle");
+    if (nonStreamToggle) nonStreamToggle.checked = configData.message_non_stream_enabled !== false;
+
     function renderSlots(configs, retryFn, timeoutFn) {
         return configs.map((cfg, idx) => {
             const provider = configData.providers.find(p => p.id === cfg.provider_id);
@@ -384,6 +387,17 @@ async function toggleMessageConcurrent() {
     } catch (e) {
         configData.message_concurrent_enabled = !checked;
         document.getElementById("msgConcurrentToggle").checked = !checked;
+    }
+}
+
+async function toggleMessageNonStream() {
+    const checked = document.getElementById("msgNonStreamToggle").checked;
+    configData.message_non_stream_enabled = checked;
+    try {
+        await saveConfig(configData);
+    } catch (e) {
+        configData.message_non_stream_enabled = !checked;
+        document.getElementById("msgNonStreamToggle").checked = !checked;
     }
 }
 

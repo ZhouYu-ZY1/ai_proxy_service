@@ -179,6 +179,12 @@ def is_message_auto_switch_enabled() -> bool:
     return bool(data.get("message_auto_switch_enabled", True))
 
 
+def is_message_non_stream_enabled() -> bool:
+    """Whether client non-stream requests may use the upstream non-stream path."""
+    data = load_config_data()
+    return bool(data.get("message_non_stream_enabled", True))
+
+
 def _build_provider_configs(items: list, data: dict) -> list[dict]:
     configs = []
     for slot, item in enumerate(items or [], start=1):

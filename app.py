@@ -82,6 +82,11 @@ async def audit_proxy_request(request, call_next):
     request.state.audit_started_at = started
     request.state.audit_first_token_latency_ms = None
     request.state.audit_token_count = 0
+    request.state.audit_input_tokens = None
+    request.state.audit_output_tokens = None
+    request.state.audit_total_tokens = None
+    request.state.audit_client_stream = None
+    request.state.audit_upstream_stream = None
     try:
         response = await call_next(request)
     except HTTPException as exc:
@@ -118,6 +123,11 @@ async def audit_proxy_request(request, call_next):
                 status_code=status_code, total_latency_ms=round((time.perf_counter() - started) * 1000),
                 first_token_latency_ms=getattr(request.state, "audit_first_token_latency_ms", None),
                 token_count=getattr(request.state, "audit_token_count", 0),
+                input_tokens=getattr(request.state, "audit_input_tokens", None),
+                output_tokens=getattr(request.state, "audit_output_tokens", None),
+                total_tokens=getattr(request.state, "audit_total_tokens", None),
+                client_stream=getattr(request.state, "audit_client_stream", None),
+                upstream_stream=getattr(request.state, "audit_upstream_stream", None),
                 error_summary=error_summary,
             )
 

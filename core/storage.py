@@ -20,7 +20,7 @@ DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 DATABASE_PATH = DATA_DIR / "ai_proxy.db"
 CONFIG_JSON_PATH = DATA_DIR / "config_data.json"
 USAGE_JSON_PATH = DATA_DIR / "usage_stats.json"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _LOCK = threading.RLock()
 
@@ -123,6 +123,11 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             first_token_latency_ms INTEGER,
             total_latency_ms INTEGER NOT NULL DEFAULT 0,
             token_count INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            total_tokens INTEGER,
+            client_stream INTEGER,
+            upstream_stream INTEGER,
             error_summary TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_request_audit_created_at ON request_audit(created_at);
@@ -135,6 +140,15 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     if "total_latency_ms" not in audit_columns:
         connection.execute("ALTER TABLE request_audit ADD COLUMN total_latency_ms INTEGER NOT NULL DEFAULT 0")
         connection.execute("UPDATE request_audit SET total_latency_ms = latency_ms")
+    for column_name, column_type in (
+        ("input_tokens", "INTEGER"),
+        ("output_tokens", "INTEGER"),
+        ("total_tokens", "INTEGER"),
+        ("client_stream", "INTEGER"),
+        ("upstream_stream", "INTEGER"),
+    ):
+        if column_name not in audit_columns:
+            connection.execute(f"ALTER TABLE request_audit ADD COLUMN {column_name} {column_type}")
 
 
 def initialize_storage() -> None:
@@ -430,6 +444,9 @@ def record_request_audit(
     *, request_id: str, model: str, status_code: int, total_latency_ms: int,
     first_token_latency_ms: int | None = None,
     token_count: int = 0, error_summary: str = "",
+    input_tokens: int | None = None, output_tokens: int | None = None,
+    total_tokens: int | None = None, client_stream: bool | None = None,
+    upstream_stream: bool | None = None,
 ) -> None:
     """Persist one proxy request outcome without storing request content."""
     initialize_storage()
@@ -438,16 +455,32 @@ def record_request_audit(
         connection.execute(
             """INSERT INTO request_audit(
                 created_at, request_id, model, status_code, latency_ms,
-                first_token_latency_ms, total_latency_ms, token_count, error_summary
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                first_token_latency_ms, total_latency_ms, token_count,
+                input_tokens, output_tokens, total_tokens, client_stream, upstream_stream,
+                error_summary
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 _utc_now_iso(), str(request_id or ""), str(model or "unknown")[:200],
                 int(status_code or 502), max(int(total_latency_ms or 0), 0),
                 max(int(first_token_latency_ms), 0) if first_token_latency_ms is not None else None,
                 max(int(total_latency_ms or 0), 0),
-                max(int(token_count or 0), 0), safe_summary,
+                max(int(token_count or 0), 0),
+                max(int(input_tokens), 0) if input_tokens is not None else None,
+                max(int(output_tokens), 0) if output_tokens is not None else None,
+                max(int(total_tokens), 0) if total_tokens is not None else None,
+                int(client_stream) if client_stream is not None else None,
+                int(upstream_stream) if upstream_stream is not None else None,
+                safe_summary,
             ),
         )
+
+
+def _request_audit_row(row: sqlite3.Row) -> dict:
+    item = dict(row)
+    for key in ("client_stream", "upstream_stream"):
+        if item[key] is not None:
+            item[key] = bool(item[key])
+    return item
 
 
 def load_usage_stability(start_time: str | None, end_time: str | None, model: str = "all", status: str = "all", page: int = 1, page_size: int = 10) -> dict:
@@ -497,7 +530,8 @@ def load_usage_stability(start_time: str | None, end_time: str | None, model: st
         page_count = max((int(request_count) + page_size - 1) // page_size, 1)
         page = min(page, page_count)
         request_rows = connection.execute(
-            "SELECT created_at, request_id, model, status_code, first_token_latency_ms, total_latency_ms, error_summary "
+            "SELECT created_at, request_id, model, status_code, first_token_latency_ms, total_latency_ms, "
+            "input_tokens, output_tokens, total_tokens, client_stream, upstream_stream, error_summary "
             "FROM request_audit" + clause + " "
             "ORDER BY id DESC LIMIT ? OFFSET ?",
             [*params, page_size, (page - 1) * page_size],
@@ -520,6 +554,6 @@ def load_usage_stability(start_time: str | None, end_time: str | None, model: st
              "average_total_latency_ms": round(float(row["total_latency"]))}
             for row in model_rows
         ],
-        "requests": [dict(row) for row in request_rows],
+        "requests": [_request_audit_row(row) for row in request_rows],
         "pagination": {"page": page, "page_size": page_size, "total": int(request_count), "pages": page_count},
     }

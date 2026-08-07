@@ -83,11 +83,20 @@ def _extract_responses_input_text(value) -> str:
 def count_input_tokens(payload: dict, api_type: str) -> int:
     try:
         encoder = _get_encoder(api_type)
-        if api_type == "openai" and "input" in payload:
-            text = _extract_responses_input_text(payload.get("input"))
-        else:
-            text = _extract_text_from_messages(payload.get("messages", []))
-        return len(encoder.encode(text)) if text else 0
+        # Count the complete prompt-bearing structure so instructions, tool schemas,
+        # tool results, and multimodal descriptors are not silently omitted.
+        excluded = {
+            "model", "stream", "stream_options", "temperature", "top_p",
+            "max_tokens", "max_completion_tokens", "max_output_tokens", "store",
+            "service_tier", "background", "metadata", "user", "safety_identifier",
+            "parallel_tool_calls",
+        }
+        material = {
+            key: value for key, value in payload.items()
+            if key not in excluded and value is not None
+        }
+        text = json.dumps(material, ensure_ascii=False, separators=(",", ":"))
+        return len(encoder.encode(text)) if material else 0
     except Exception:
         logger.debug("input token 计数失败, api_type=%s", api_type)
         return 0
@@ -104,42 +113,94 @@ def count_output_tokens(text: str, api_type: str) -> int:
         return 0
 
 
+def extract_usage_token_counts(data: dict) -> tuple[int | None, int | None, int | None]:
+    """Extract upstream usage from normal responses or terminal SSE events."""
+    sources = [data]
+    for key in ("response", "message"):
+        nested = data.get(key)
+        if isinstance(nested, dict):
+            sources.append(nested)
+
+    usage = next(
+        (source.get("usage") for source in sources if isinstance(source.get("usage"), dict)),
+        None,
+    )
+    if usage is None:
+        return None, None, None
+
+    def first_count(*keys: str) -> int | None:
+        for key in keys:
+            value = usage.get(key)
+            if value is not None:
+                try:
+                    return max(int(value), 0)
+                except (TypeError, ValueError):
+                    continue
+        return None
+
+    input_tokens = first_count("input_tokens", "prompt_tokens")
+    output_tokens = first_count("output_tokens", "completion_tokens")
+    total_tokens = first_count("total_tokens")
+    if total_tokens is None and input_tokens is not None and output_tokens is not None:
+        total_tokens = input_tokens + output_tokens
+    return input_tokens, output_tokens, total_tokens
+
+
 def count_tokens_from_response(response_text: str, api_type: str) -> int:
     try:
         data = json.loads(response_text)
     except (json.JSONDecodeError, ValueError):
         return count_output_tokens(response_text, api_type)
 
-    choices = data.get("choices") or []
-    text_parts = []
-    for choice in choices:
-        message = choice.get("message") or {}
-        delta = choice.get("delta") or {}
-        for obj in (message, delta):
-            content = obj.get("content")
-            if content:
-                text_parts.append(str(content))
-
-    content_block = data.get("content")
-    if isinstance(content_block, list):
-        for block in content_block:
-            if isinstance(block, dict) and block.get("type") == "text":
-                text = block.get("text")
-                if text:
-                    text_parts.append(str(text))
-
-    # OpenAI Responses API: {"output": [{"content": [{"type": "output_text", "text": ...}]}]}
-    for output_item in data.get("output") or []:
-        if not isinstance(output_item, dict):
+    generated_values = []
+    for choice in data.get("choices") or []:
+        if not isinstance(choice, dict):
             continue
-        text_parts.append(_stringify_content(output_item.get("content")))
-        for key in ("text", "output_text", "refusal", "arguments"):
-            value = output_item.get(key)
-            if value:
-                text_parts.append(str(value))
+        generated_values.extend(value for value in (choice.get("message"), choice.get("delta")) if value)
+    if data.get("content") is not None:
+        generated_values.append(data["content"])
+    generated_values.extend(data.get("output") or [])
+
+    skipped_keys = {
+        "id", "object", "type", "role", "status", "finish_reason",
+        "call_id", "encrypted_content",
+    }
+    text_parts = []
+
+    def collect_generated_text(value, key: str = "") -> None:
+        if isinstance(value, str):
+            if value and key not in skipped_keys:
+                text_parts.append(value)
+            return
+        if isinstance(value, list):
+            for item in value:
+                collect_generated_text(item)
+            return
+        if isinstance(value, dict):
+            for child_key, child_value in value.items():
+                if child_key not in skipped_keys:
+                    collect_generated_text(child_value, child_key)
+
+    for value in generated_values:
+        collect_generated_text(value)
 
     text_parts = [part for part in text_parts if part]
     if text_parts:
         return count_output_tokens("\n".join(text_parts), api_type)
 
     return count_output_tokens(response_text, api_type)
+
+
+def resolve_response_token_counts(
+    response_text: str, api_type: str, fallback_input_tokens: int = 0,
+) -> tuple[int, int, int]:
+    """Prefer exact upstream usage and fill missing values with local estimates."""
+    try:
+        data = json.loads(response_text)
+    except (json.JSONDecodeError, ValueError):
+        data = {}
+    usage_input, usage_output, usage_total = extract_usage_token_counts(data)
+    input_tokens = usage_input if usage_input is not None else max(int(fallback_input_tokens or 0), 0)
+    output_tokens = usage_output if usage_output is not None else count_tokens_from_response(response_text, api_type)
+    total_tokens = usage_total if usage_total is not None else input_tokens + output_tokens
+    return input_tokens, output_tokens, total_tokens

@@ -20,6 +20,11 @@
                     <span class="toggle-slider"></span>
                     <span class="toggle-label">自动切换</span>
                 </label>
+                <label class="toggle-switch" style="margin-left:12px;" title="允许非流式请求直接发送至上游；关闭后会强制走流式上游并汇总返回">
+                    <input type="checkbox" id="msgNonStreamToggle" onchange="toggleMessageNonStream()">
+                    <span class="toggle-slider"></span>
+                    <span class="toggle-label">非流式</span>
+                </label>
             </div>
             <div id="curMessageProviders" class="current-image-providers"></div>
         </div>

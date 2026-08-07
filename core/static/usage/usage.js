@@ -2,6 +2,16 @@ function formatNumber(value, digits = 0) { return Number(value || 0).toLocaleStr
 function formatLatency(value) { return value == null ? "-" : `${formatNumber(value)} ms`; }
 function formatTokenNumber(value) { const num = Number(value || 0); return num < 1000 ? formatNumber(num) : num < 1000000 ? `${formatNumber(num / 1000, 2)}K` : `${formatNumber(num / 1000000, 2)}M`; }
 function formatUsageTime(value) { const date = new Date(value); return value && !Number.isNaN(date.getTime()) ? date.toLocaleString("zh-CN") : "-"; }
+function formatRequestTokens(item) {
+    if (item.input_tokens == null && item.output_tokens == null && item.total_tokens == null) return "-";
+    const value = tokenCount => tokenCount == null ? "-" : formatNumber(tokenCount);
+    return `${value(item.input_tokens)} / ${value(item.output_tokens)} / ${value(item.total_tokens)}`;
+}
+function formatStreamMode(value) { return value == null ? "未知" : Number(value) ? "流式" : "非流式"; }
+function formatRequestModes(item) {
+    if (item.client_stream == null && item.upstream_stream == null) return "-";
+    return `${formatStreamMode(item.client_stream)} → ${formatStreamMode(item.upstream_stream)}`;
+}
 const stability$ = id => document.getElementById(id);
 const pct = value => `${Number(value || 0).toFixed(1)}%`;
 const twoDigits = value => String(value).padStart(2, "0");
@@ -61,7 +71,7 @@ function setStabilityDates(range) {
     startInput.value = dayKey(start);
 }
 function syncModelOptions(models) { const select = stability$("stabilityModel"); const current = select.value; select.replaceChildren(new Option("全部模型", "all"), ...models.map(item => new Option(item.model, item.model))); select.value = models.some(item => item.model === current) ? current : "all"; }
-function renderStabilityMetrics(summary) { stability$("stabilityTotal").textContent = formatNumber(summary.total); stability$("stabilitySuccessRate").textContent = pct(summary.success_rate); stability$("stabilityFirstTokenLatency").textContent = formatLatency(summary.average_first_token_latency_ms); stability$("stabilityTotalLatency").textContent = formatLatency(summary.average_total_latency_ms); stability$("stabilityFails").textContent = formatNumber(summary.failed); stability$("stabilitySuccessHint").textContent = summary.total ? `${formatNumber(summary.success)} 次成功` : "暂无请求记录"; stability$("stabilityFirstTokenLatencyHint").textContent = summary.average_first_token_latency_ms == null ? "暂无首字数据" : "仅统计含实际文本的流式请求"; stability$("stabilityTotalLatencyHint").textContent = summary.total ? "请求完成前的平均耗时" : "暂无耗时数据"; stability$("stabilityFailHint").textContent = summary.failed ? "请查看失败明细" : "当前筛选内无失败请求"; }
+function renderStabilityMetrics(summary) { stability$("stabilityTotal").textContent = formatNumber(summary.total); stability$("stabilitySuccessRate").textContent = pct(summary.success_rate); stability$("stabilityFirstTokenLatency").textContent = formatLatency(summary.average_first_token_latency_ms); stability$("stabilityTotalLatency").textContent = formatLatency(summary.average_total_latency_ms); stability$("stabilityFails").textContent = formatNumber(summary.failed); stability$("stabilitySuccessHint").textContent = summary.total ? `${formatNumber(summary.success)} 次成功` : "暂无请求记录"; stability$("stabilityFirstTokenLatencyHint").textContent = summary.average_first_token_latency_ms == null ? "暂无首字数据" : "统计首个文本或工具调用增量"; stability$("stabilityTotalLatencyHint").textContent = summary.total ? "请求完成前的平均耗时" : "暂无耗时数据"; stability$("stabilityFailHint").textContent = summary.failed ? "请查看失败明细" : "当前筛选内无失败请求"; }
 function renderStabilityChart(trend) {
     const svg = stability$("stabilityChart");
     const ns = "http://www.w3.org/2000/svg";
@@ -175,7 +185,41 @@ function renderStabilityModels(models = stabilityModels) {
     stability$("stabilityModelsPrev").disabled = stabilityModelsPage <= 1;
     stability$("stabilityModelsNext").disabled = stabilityModelsPage >= pages;
 }
-function renderStabilityRequests(requests, pagination) { const body = stability$("stabilityErrorRows"); body.replaceChildren(); stability$("stabilityErrorCaption").textContent = pagination.total ? `共 ${formatNumber(pagination.total)} 条请求，每页 10 条` : "当前筛选条件下没有请求"; stability$("stabilityPageInfo").textContent = `第 ${pagination.page} / ${pagination.pages} 页`; stability$("stabilityPrev").disabled = pagination.page <= 1; stability$("stabilityNext").disabled = pagination.page >= pagination.pages; if (!requests.length) { const row = body.insertRow(); const cell = row.insertCell(); cell.colSpan = 7; cell.className = "empty-state"; cell.textContent = "没有符合条件的请求"; return; } requests.forEach(item => { const row = body.insertRow(); [formatUsageTime(item.created_at), item.model, String(item.status_code), item.first_token_latency_ms == null ? "-" : `${formatNumber(item.first_token_latency_ms)} ms`, `${formatNumber(item.total_latency_ms)} ms`, item.request_id, item.error_summary || "-"].forEach((value, index) => { const cell = row.insertCell(); cell.textContent = value; if (index === 2) cell.className = `status-code s${String(item.status_code)[0]}`; if (index === 5) cell.className = "request-id"; }); }); }
+function renderStabilityRequests(requests, pagination) {
+    const body = stability$("stabilityErrorRows");
+    body.replaceChildren();
+    stability$("stabilityErrorCaption").textContent = pagination.total ? `共 ${formatNumber(pagination.total)} 条请求，每页 10 条` : "当前筛选条件下没有请求";
+    stability$("stabilityPageInfo").textContent = `第 ${pagination.page} / ${pagination.pages} 页`;
+    stability$("stabilityPrev").disabled = pagination.page <= 1;
+    stability$("stabilityNext").disabled = pagination.page >= pagination.pages;
+    if (!requests.length) {
+        const row = body.insertRow();
+        const cell = row.insertCell();
+        cell.colSpan = 9;
+        cell.className = "empty-state";
+        cell.textContent = "没有符合条件的请求";
+        return;
+    }
+    requests.forEach(item => {
+        const row = body.insertRow();
+        const cells = [
+            [formatUsageTime(item.created_at), ""],
+            [item.model, ""],
+            [String(item.status_code), `status-code s${String(item.status_code)[0]}`],
+            [item.first_token_latency_ms == null ? "-" : `${formatNumber(item.first_token_latency_ms)} ms`, ""],
+            [`${formatNumber(item.total_latency_ms)} ms`, ""],
+            [formatRequestTokens(item), "token-breakdown"],
+            [formatRequestModes(item), "stream-mode"],
+            [item.request_id, "request-id"],
+            [item.error_summary || "-", ""],
+        ];
+        cells.forEach(([value, className]) => {
+            const cell = row.insertCell();
+            cell.textContent = value;
+            if (className) cell.className = className;
+        });
+    });
+}
 async function loadStability() {
     const params = new URLSearchParams({
         start_date: stability$("stabilityStart").value,

@@ -19,7 +19,7 @@ from core.config import (
     UPSTREAM_MAX_KEEPALIVE_CONNECTIONS,
     UPSTREAM_POOL_TIMEOUT,
 )
-from core.token_counter import count_output_tokens
+from core.token_counter import count_output_tokens, extract_usage_token_counts
 from core.usage_stats import record_usage
 from core.forward.proxy_manager import ProxyRoute, wrap_via_url_proxy
 
@@ -140,6 +140,16 @@ def _json_bytes(data: dict) -> bytes:
     return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 
+def _with_stream_usage(payload: dict, path: str) -> dict:
+    """Request the terminal usage chunk for streamed Chat Completions."""
+    if path != "/v1/chat/completions":
+        return payload
+    stream_options = payload.get("stream_options")
+    stream_options = dict(stream_options) if isinstance(stream_options, dict) else {}
+    stream_options["include_usage"] = True
+    return {**payload, "stream_options": stream_options}
+
+
 async def _next_stream_chunk(stream_iter):
     """Read one upstream chunk, failing when no upstream data arrives in time."""
     try:
@@ -171,25 +181,48 @@ def _log_stream_token_count(request: Request, output_tokens: int) -> None:
     )
 
 
-def _extract_sse_text(line: str) -> str:
-    """从 SSE data: 行中提取可计入输出 token 的文本。"""
+_RESPONSES_OUTPUT_DELTA_TYPES = {
+    "response.output_text.delta",
+    "response.function_call_arguments.delta",
+    "response.custom_tool_call_input.delta",
+    "response.reasoning_summary_text.delta",
+    "response.reasoning_text.delta",
+    "response.refusal.delta",
+    "response.audio_transcript.delta",
+    "response.code_interpreter_call_code.delta",
+    "response.mcp_call_arguments.delta",
+}
+
+
+def _decode_sse_data(line: str) -> dict | None:
     line = line.strip()
     if not line.startswith("data:"):
-        return ""
+        return None
     data_text = line.removeprefix("data:").strip()
     if not data_text or data_text == "[DONE]":
-        return ""
+        return None
     try:
         data = json.loads(data_text)
     except json.JSONDecodeError:
-        return ""
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _extract_sse_data_text(data: dict) -> str:
+    """Extract generated text, reasoning, and tool arguments for local fallback counts."""
 
     parts = []
     for choice in data.get("choices") or []:
         delta = choice.get("delta") or {}
         content = delta.get("content")
-        if content:
-            parts.append(str(content))
+        if isinstance(content, str) and content:
+            parts.append(content)
+        elif isinstance(content, list):
+            parts.extend(
+                str(item.get("text") or "")
+                for item in content
+                if isinstance(item, dict) and item.get("text")
+            )
         tool_calls = delta.get("tool_calls") or []
         for tool_call in tool_calls:
             if not isinstance(tool_call, dict):
@@ -204,15 +237,12 @@ def _extract_sse_text(line: str) -> str:
 
     if data.get("type") == "content_block_delta":
         delta = data.get("delta") or {}
-        text = delta.get("text")
-        if text:
-            parts.append(str(text))
-        partial_json = delta.get("partial_json")
-        if partial_json:
-            parts.append(str(partial_json))
+        for key in ("text", "partial_json", "thinking"):
+            value = delta.get(key)
+            if value:
+                parts.append(str(value))
 
-    # OpenAI Responses API streams text as response.output_text.delta events.
-    if data.get("type") == "response.output_text.delta":
+    if data.get("type") in _RESPONSES_OUTPUT_DELTA_TYPES:
         delta = data.get("delta")
         if delta:
             parts.append(str(delta))
@@ -220,37 +250,101 @@ def _extract_sse_text(line: str) -> str:
     return "".join(parts)
 
 
-def _extract_sse_visible_text(line: str) -> str:
-    """Return only generated user-visible text, excluding SSE metadata and tool calls."""
-    line = line.strip()
-    if not line.startswith("data:"):
+def _extract_sse_text(line: str) -> str:
+    data = _decode_sse_data(line)
+    if data is None:
         return ""
-    data_text = line.removeprefix("data:").strip()
-    if not data_text or data_text == "[DONE]":
-        return ""
-    try:
-        data = json.loads(data_text)
-    except json.JSONDecodeError:
-        return ""
+    return _extract_sse_data_text(data)
 
-    parts = []
+
+def _has_sse_model_output(data: dict) -> bool:
+    """Return whether this event carries generated output rather than lifecycle metadata."""
     for choice in data.get("choices") or []:
         delta = choice.get("delta") or {}
         content = delta.get("content")
         if isinstance(content, str) and content:
-            parts.append(content)
+            return True
         elif isinstance(content, list):
-            parts.extend(str(item.get("text") or "") for item in content if isinstance(item, dict) and item.get("text"))
-        # Tool calls are a meaningful first streamed output even before textual content arrives.
+            if any(isinstance(item, dict) and item.get("text") for item in content):
+                return True
         if delta.get("tool_calls"):
-            parts.append("[tool_call]")
+            return True
     if data.get("type") == "content_block_delta":
-        text = (data.get("delta") or {}).get("text")
-        if text:
-            parts.append(str(text))
-    if data.get("type") == "response.output_text.delta" and data.get("delta"):
-        parts.append(str(data["delta"]))
-    return "".join(parts)
+        delta = data.get("delta") or {}
+        if any(delta.get(key) for key in ("text", "partial_json", "thinking")):
+            return True
+    return data.get("type") in _RESPONSES_OUTPUT_DELTA_TYPES and bool(data.get("delta"))
+
+
+def _set_audit_token_counts(
+    request: Request, input_tokens: int, output_tokens: int, total_tokens: int | None = None,
+) -> None:
+    input_count = max(int(input_tokens or 0), 0)
+    output_count = max(int(output_tokens or 0), 0)
+    request.state.audit_input_tokens = input_count
+    request.state.audit_output_tokens = output_count
+    request.state.audit_total_tokens = (
+        max(int(total_tokens), 0) if total_tokens is not None else input_count + output_count
+    )
+    # Keep the legacy field populated for existing callers and tests.
+    request.state.audit_token_count = output_count
+
+
+class StreamAuditTracker:
+    """Track first visible output and local token counts across SSE chunks."""
+
+    def __init__(self, request: Request, api_type: str, input_tokens: int = 0):
+        self.request = request
+        self.api_type = api_type
+        self.input_tokens = input_tokens
+        self.output_text = ""
+        self.text_buffer = ""
+        self.usage_input_tokens = None
+        self.usage_output_tokens = None
+        request.state.audit_upstream_stream = True
+        _set_audit_token_counts(request, input_tokens, 0)
+
+    def _consume_line(self, line: str) -> None:
+        data = _decode_sse_data(line)
+        if data is None:
+            return
+        self.output_text += _extract_sse_data_text(data)
+        if (
+            getattr(self.request.state, "audit_first_token_latency_ms", None) is None
+            and _has_sse_model_output(data)
+        ):
+            self.request.state.audit_first_token_latency_ms = round(
+                (time.perf_counter() - self.request.state.audit_started_at) * 1000
+            )
+        usage_input, usage_output, _ = extract_usage_token_counts(data)
+        if usage_input is not None:
+            self.usage_input_tokens = usage_input
+        if usage_output is not None:
+            self.usage_output_tokens = usage_output
+
+    def consume(self, chunk: bytes) -> int:
+        self.text_buffer += chunk.decode("utf-8", errors="ignore")
+        lines = self.text_buffer.splitlines(keepends=True)
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            self.text_buffer = lines.pop()
+        else:
+            self.text_buffer = ""
+        for line in lines:
+            self._consume_line(line)
+        return self._update_counts()
+
+    def finish(self) -> int:
+        if self.text_buffer:
+            self._consume_line(self.text_buffer)
+            self.text_buffer = ""
+        return self._update_counts()
+
+    def _update_counts(self) -> int:
+        local_output_tokens = count_output_tokens(self.output_text, self.api_type)
+        input_tokens = self.usage_input_tokens if self.usage_input_tokens is not None else self.input_tokens
+        output_tokens = self.usage_output_tokens if self.usage_output_tokens is not None else local_output_tokens
+        _set_audit_token_counts(self.request, input_tokens, output_tokens)
+        return output_tokens
 
 
 def stream_generator(
@@ -267,30 +361,13 @@ def stream_generator(
 
     async def _generate():
         chunk_count = 0
-        output_text = ""
-        text_buffer = ""
         received_upstream_data = False
         last_logged_token_count = -1
+        audit_tracker = StreamAuditTracker(request, api_type, input_tokens)
 
         def consume(chunk: bytes) -> None:
-            nonlocal text_buffer, output_text, last_logged_token_count
-            text_buffer += chunk.decode("utf-8", errors="ignore")
-            lines = text_buffer.splitlines(keepends=True)
-            if lines and not lines[-1].endswith(("\n", "\r")):
-                text_buffer = lines.pop()
-            else:
-                text_buffer = ""
-            for line in lines:
-                output_text += _extract_sse_text(line)
-                if (
-                    getattr(request.state, "audit_first_token_latency_ms", None) is None
-                    and _extract_sse_visible_text(line)
-                ):
-                    request.state.audit_first_token_latency_ms = round(
-                        (time.perf_counter() - request.state.audit_started_at) * 1000
-                    )
-            output_tokens = count_output_tokens(output_text, api_type)
-            request.state.audit_token_count = output_tokens
+            nonlocal last_logged_token_count
+            output_tokens = audit_tracker.consume(chunk)
             if output_tokens != last_logged_token_count:
                 _log_stream_token_count(request, output_tokens)
                 last_logged_token_count = output_tokens
@@ -329,13 +406,14 @@ def stream_generator(
                 if forwarded is not None:
                     yield forwarded
 
-            if text_buffer:
-                output_text += _extract_sse_text(text_buffer)
-            output_tokens = count_output_tokens(output_text, api_type)
-            request.state.audit_token_count = output_tokens
-            total_tokens = input_tokens + output_tokens
+            output_tokens = audit_tracker.finish()
+            actual_input_tokens = request.state.audit_input_tokens
+            total_tokens = request.state.audit_total_tokens
             await record_usage(total_tokens)
-            logger.info("流式传输完成，分片数=%d input=%d output=%d total=%d", chunk_count, input_tokens, output_tokens, total_tokens)
+            logger.info(
+                "流式传输完成，分片数=%d input=%d output=%d total=%d",
+                chunk_count, actual_input_tokens, output_tokens, total_tokens,
+            )
         except asyncio.CancelledError:
             logger.info("流式传输客户端断开，分片数=%d", chunk_count)
             raise

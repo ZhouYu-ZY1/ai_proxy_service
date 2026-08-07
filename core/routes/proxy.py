@@ -7,12 +7,14 @@ from core.config_manager import (
     get_active_openai_provider_configs,
     get_active_anthropic_provider_configs,
     get_active_provider,
+    is_message_non_stream_enabled,
 )
 from core.forward import (
     forward_image_form,
     forward_image_normal,
     forward_message_normal,
     forward_message_stream,
+    forward_message_stream_as_normal,
     forward_normal,
     forward_stream,
     verify_anthropic_auth,
@@ -25,6 +27,21 @@ from core.token_counter import count_input_tokens
 logger = logging.getLogger("ai_proxy_service")
 
 router = APIRouter()
+
+
+def _active_provider_stream_config() -> list[dict]:
+    provider = get_active_provider()
+    if not provider:
+        raise HTTPException(status_code=502, detail="No active message provider")
+    keys = provider.get("keys", [])
+    index = provider.get("active_message_key_index", provider.get("active_key_index", 0))
+    entry = keys[index] if 0 <= index < len(keys) else ""
+    api_key = entry.get("key", "") if isinstance(entry, dict) else entry
+    return [{
+        "provider_id": provider["id"], "provider": provider, "base_url": provider.get("base_url", ""),
+        "api_key": api_key, "slot": 1, "retry_attempts": provider.get("retry_attempts", 3),
+        "timeout_seconds": 300,
+    }]
 
 
 async def _forward_chat_with_proxy(request: Request, operation):
@@ -82,6 +99,11 @@ def _prepare_anthropic_payloads(body: dict, configs: list[dict]) -> list[dict]:
     return payloads
 
 
+def _set_audit_request_metadata(request: Request, body: dict, input_tokens: int) -> None:
+    request.state.audit_client_stream = bool(body.get("stream", False))
+    request.state.audit_input_tokens = max(int(input_tokens or 0), 0)
+
+
 @router.get("/health")
 async def health():
     return {"status": "ok"}
@@ -99,6 +121,7 @@ async def chat_completions(request: Request, authorization: str = Header(default
     request.state.audit_model = str(body.get("model") or "unknown")
     api_type = "openai"
     input_tokens = count_input_tokens(body, api_type)
+    _set_audit_request_metadata(request, body, input_tokens)
     msg_configs = get_active_openai_provider_configs()
     if len(msg_configs) >= 2:
         msg_configs = msg_configs[:2]
@@ -113,6 +136,11 @@ async def chat_completions(request: Request, authorization: str = Header(default
         )
         if is_stream:
             return await _forward_chat_with_proxy(request, lambda: forward_message_stream(request, payloads, "/v1/chat/completions", msg_configs, api_type=api_type, input_tokens=input_tokens))
+        if not is_message_non_stream_enabled():
+            for payload in payloads:
+                payload["stream"] = True
+            logger.info("客户端非流式请求改走上游流式汇总")
+            return await _forward_chat_with_proxy(request, lambda: forward_message_stream_as_normal(request, payloads, "/v1/chat/completions", msg_configs, api_type=api_type, input_tokens=input_tokens))
         return await _forward_chat_with_proxy(request, lambda: forward_message_normal(request, payloads, "/v1/chat/completions", msg_configs, api_type=api_type, input_tokens=input_tokens))
     try:
         payload, target_model = prepare_openai_body(body)
@@ -123,6 +151,13 @@ async def chat_completions(request: Request, authorization: str = Header(default
     logger.info("收到 OpenAI 兼容请求，模型 %s -> %s，流式 %s", body.get("model"), target_model, is_stream)
     if is_stream:
         return await _forward_chat_with_proxy(request, lambda: forward_stream(request, payload, "/v1/chat/completions", api_type=api_type, input_tokens=input_tokens))
+    if not is_message_non_stream_enabled():
+        payload["stream"] = True
+        logger.info("客户端非流式请求改走上游流式汇总")
+        return await _forward_chat_with_proxy(request, lambda: forward_message_stream_as_normal(
+            request, [payload], "/v1/chat/completions", _active_provider_stream_config(),
+            api_type=api_type, input_tokens=input_tokens,
+        ))
     return await _forward_chat_with_proxy(request, lambda: forward_normal(request, payload, "/v1/chat/completions", api_type=api_type, input_tokens=input_tokens))
 
 
@@ -133,6 +168,7 @@ async def responses(request: Request, authorization: str = Header(default="")):
     request.state.audit_model = str(body.get("model") or "unknown")
     api_type = "openai"
     input_tokens = count_input_tokens(body, api_type)
+    _set_audit_request_metadata(request, body, input_tokens)
     msg_configs = get_active_openai_provider_configs()
     if len(msg_configs) >= 2:
         msg_configs = msg_configs[:2]
@@ -147,6 +183,11 @@ async def responses(request: Request, authorization: str = Header(default="")):
         )
         if is_stream:
             return await _forward_chat_with_proxy(request, lambda: forward_message_stream(request, payloads, "/v1/responses", msg_configs, api_type=api_type, input_tokens=input_tokens))
+        if not is_message_non_stream_enabled():
+            for payload in payloads:
+                payload["stream"] = True
+            logger.info("客户端非流式请求改走上游流式汇总")
+            return await _forward_chat_with_proxy(request, lambda: forward_message_stream_as_normal(request, payloads, "/v1/responses", msg_configs, api_type=api_type, input_tokens=input_tokens))
         return await _forward_chat_with_proxy(request, lambda: forward_message_normal(request, payloads, "/v1/responses", msg_configs, api_type=api_type, input_tokens=input_tokens))
     try:
         payload, target_model = prepare_openai_body(body)
@@ -157,6 +198,13 @@ async def responses(request: Request, authorization: str = Header(default="")):
     logger.info("收到 OpenAI Responses 请求，模型 %s -> %s，流式 %s", body.get("model"), target_model, is_stream)
     if is_stream:
         return await _forward_chat_with_proxy(request, lambda: forward_stream(request, payload, "/v1/responses", api_type=api_type, input_tokens=input_tokens))
+    if not is_message_non_stream_enabled():
+        payload["stream"] = True
+        logger.info("客户端非流式请求改走上游流式汇总")
+        return await _forward_chat_with_proxy(request, lambda: forward_message_stream_as_normal(
+            request, [payload], "/v1/responses", _active_provider_stream_config(),
+            api_type=api_type, input_tokens=input_tokens,
+        ))
     return await _forward_chat_with_proxy(request, lambda: forward_normal(request, payload, "/v1/responses", api_type=api_type, input_tokens=input_tokens))
 
 
@@ -167,6 +215,7 @@ async def messages(request: Request, x_api_key: str = Header(default=""), author
     request.state.audit_model = str(body.get("model") or "unknown")
     api_type = "anthropic"
     input_tokens = count_input_tokens(body, api_type)
+    _set_audit_request_metadata(request, body, input_tokens)
     msg_configs = get_active_anthropic_provider_configs()
     if len(msg_configs) >= 2:
         msg_configs = msg_configs[:2]
@@ -181,6 +230,11 @@ async def messages(request: Request, x_api_key: str = Header(default=""), author
         )
         if is_stream:
             return await _forward_chat_with_proxy(request, lambda: forward_message_stream(request, payloads, "/v1/messages", msg_configs, api_type=api_type, input_tokens=input_tokens))
+        if not is_message_non_stream_enabled():
+            for payload in payloads:
+                payload["stream"] = True
+            logger.info("客户端非流式请求改走上游流式汇总")
+            return await _forward_chat_with_proxy(request, lambda: forward_message_stream_as_normal(request, payloads, "/v1/messages", msg_configs, api_type=api_type, input_tokens=input_tokens))
         return await _forward_chat_with_proxy(request, lambda: forward_message_normal(request, payloads, "/v1/messages", msg_configs, api_type=api_type, input_tokens=input_tokens))
     provider = get_active_provider()
     process_system = provider.get("process_system_prompt", False) if provider else False
@@ -193,6 +247,13 @@ async def messages(request: Request, x_api_key: str = Header(default=""), author
     logger.info("收到 Anthropic 兼容请求，模型 %s -> %s，流式 %s", body.get("model"), target_model, is_stream)
     if is_stream:
         return await _forward_chat_with_proxy(request, lambda: forward_stream(request, payload, "/v1/messages", api_type=api_type, input_tokens=input_tokens))
+    if not is_message_non_stream_enabled():
+        payload["stream"] = True
+        logger.info("客户端非流式请求改走上游流式汇总")
+        return await _forward_chat_with_proxy(request, lambda: forward_message_stream_as_normal(
+            request, [payload], "/v1/messages", _active_provider_stream_config(),
+            api_type=api_type, input_tokens=input_tokens,
+        ))
     return await _forward_chat_with_proxy(request, lambda: forward_normal(request, payload, "/v1/messages", api_type=api_type, input_tokens=input_tokens))
 
 

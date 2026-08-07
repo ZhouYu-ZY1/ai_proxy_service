@@ -3,7 +3,7 @@ from core.forward.backup import IMAGE_BACKUP_DIR
 from core.forward.base import forward_form, forward_normal, forward_stream
 from core.forward.http_client import close_http_client, init_http_client
 from core.forward.image import forward_image_form, forward_image_normal
-from core.forward.message import forward_message_normal, forward_message_stream
+from core.forward.message import forward_message_normal, forward_message_stream, forward_message_stream_as_normal
 
 __all__ = [
     "init_http_client",
@@ -17,5 +17,6 @@ __all__ = [
     "forward_image_form",
     "forward_message_normal",
     "forward_message_stream",
+    "forward_message_stream_as_normal",
     "IMAGE_BACKUP_DIR",
 ]

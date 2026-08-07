@@ -17,12 +17,14 @@ from core.forward.http_client import (
     _mask_key,
     _max_attempts_for_status,
     _retry_delay_seconds,
+    _set_audit_token_counts,
     _should_retry_exception,
     _should_retry_status,
+    _with_stream_usage,
     get_http_client,
     stream_generator,
 )
-from core.token_counter import count_tokens_from_response
+from core.token_counter import resolve_response_token_counts
 from core.usage_stats import record_usage
 from core.forward.proxy_manager import ProxyRoute
 
@@ -30,6 +32,7 @@ logger = logging.getLogger("ai_proxy_service")
 
 
 async def forward_normal(request: Request, payload: dict, path: str, *, api_type: str = "openai", input_tokens: int = 0, getter=get_active_base_url_and_key, route: ProxyRoute | None = None):
+    request.state.audit_upstream_stream = False
     route = route or getattr(request.state, "proxy_route", None)
     base_url, api_key = getter()
     target_url = _build_target_url(base_url, path, route)
@@ -83,10 +86,13 @@ async def forward_normal(request: Request, payload: dict, path: str, *, api_type
         break
     response = last_response
     if response.status_code < 400:
-        output_tokens = 0
+        total_tokens = input_tokens
         if "application/json" in response.headers.get("content-type", ""):
-            output_tokens = count_tokens_from_response(response.text, api_type)
-        await record_usage(input_tokens + output_tokens)
+            actual_input, output_tokens, total_tokens = resolve_response_token_counts(
+                response.text, api_type, input_tokens,
+            )
+            _set_audit_token_counts(request, actual_input, output_tokens, total_tokens)
+        await record_usage(total_tokens)
     return Response(
         content=response.content,
         status_code=response.status_code,
@@ -124,6 +130,8 @@ async def forward_form(request: Request, path: str, *, getter=get_active_base_ur
 
 
 async def forward_stream(request: Request, payload: dict, path: str, *, api_type: str = "openai", input_tokens: int = 0, getter=get_active_base_url_and_key, route: ProxyRoute | None = None):
+    request.state.audit_upstream_stream = True
+    payload = _with_stream_usage(payload, path)
     route = route or getattr(request.state, "proxy_route", None)
     base_url, api_key = getter()
     target_url = _build_target_url(base_url, path, route)

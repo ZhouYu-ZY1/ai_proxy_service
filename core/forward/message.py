@@ -18,13 +18,16 @@ from core.forward.http_client import (
     _mask_key,
     _next_stream_chunk,
     _retry_delay_seconds,
+    _set_audit_token_counts,
+    _with_stream_usage,
     StreamIdleTimeout,
     get_http_client,
     stream_generator,
 )
-from core.token_counter import count_tokens_from_response
+from core.token_counter import resolve_response_token_counts
 from core.usage_stats import record_usage
 from core.forward.proxy_manager import ProxyRoute
+from core.forward.stream_collect import collect_stream_as_json
 
 logger = logging.getLogger("ai_proxy_service")
 
@@ -229,6 +232,7 @@ async def _message_single_normal_result(request, payload, path, config):
 async def _message_single_stream_open(
     request: Request, payload: dict, path: str, config: dict, route: ProxyRoute | None = None,
 ) -> StreamResult:
+    payload = _with_stream_usage(payload, path)
     route = route or getattr(request.state, "proxy_route", None)
     base_url = config["base_url"]
     api_key = config["api_key"]
@@ -571,13 +575,22 @@ async def _strategy_sequential_stream(request, payloads, path, configs, *, api_t
 # Public entry points
 # ---------------------------------------------------------------------------
 
-async def _record_normal_usage(response, *, api_type: str = "openai", input_tokens: int = 0):
+async def _record_normal_usage(request: Request, response, *, api_type: str = "openai", input_tokens: int = 0):
     if "application/json" in response.headers.get("content-type", ""):
-        output_tokens = count_tokens_from_response(response.text, api_type)
-        await record_usage(input_tokens + output_tokens)
+        body = getattr(response, "body", None)
+        if body is None:
+            body = getattr(response, "content", b"")
+        if isinstance(body, bytes):
+            body = body.decode("utf-8", errors="replace")
+        actual_input, output_tokens, total_tokens = resolve_response_token_counts(
+            body, api_type, input_tokens,
+        )
+        _set_audit_token_counts(request, actual_input, output_tokens, total_tokens)
+        await record_usage(total_tokens)
 
 
 async def forward_message_normal(request: Request, payloads: list[dict], path: str, configs: list[dict], *, api_type: str = "openai", input_tokens: int = 0):
+    request.state.audit_upstream_stream = False
     request.state.audit_model = str((payloads[0] if payloads else {}).get("model") or "unknown")
     concurrent = is_message_concurrent_enabled()
     if len(configs) >= 2:
@@ -586,7 +599,7 @@ async def forward_message_normal(request: Request, payloads: list[dict], path: s
             response = await _strategy_concurrent_normal(request, payloads, path, configs)
         else:
             response = await _strategy_sequential_normal(request, payloads, path, configs)
-        await _record_normal_usage(response, api_type=api_type, input_tokens=input_tokens)
+        await _record_normal_usage(request, response, api_type=api_type, input_tokens=input_tokens)
         return Response(
             content=response.content, status_code=response.status_code,
             media_type=response.headers.get("content-type", "application/json"),
@@ -594,14 +607,54 @@ async def forward_message_normal(request: Request, payloads: list[dict], path: s
 
     result = await _message_single_normal(request, payloads[0], path, configs[0])
     request.state.audit_model = result.model or "unknown"
-    await _record_normal_usage(result.response, api_type=api_type, input_tokens=input_tokens)
+    await _record_normal_usage(request, result.response, api_type=api_type, input_tokens=input_tokens)
     return Response(
         content=result.response.content, status_code=result.response.status_code,
         media_type=result.response.headers.get("content-type", "application/json"),
     )
 
 
+async def forward_message_stream_as_normal(request: Request, payloads: list[dict], path: str, configs: list[dict], *, api_type: str = "openai", input_tokens: int = 0):
+    """Use the established streaming upstream path, then return a merged JSON response."""
+    request.state.audit_upstream_stream = True
+    auto_switch = is_message_auto_switch_enabled()
+    configs = configs[:3]
+    last_error = None
+    for i, config in enumerate(configs):
+        try:
+            sr = await _message_single_stream_open(request, payloads[i], path, config)
+            if sr.upstream_cm is None:
+                last_error = HTTPException(status_code=sr.status or 502, detail="Stream open failed")
+            else:
+                merged = await collect_stream_as_json(
+                    sr.upstream_cm, sr.response, api_type=api_type, path=path,
+                    request=request, input_tokens=input_tokens,
+                )
+                response = Response(
+                    content=json.dumps(merged, ensure_ascii=False).encode("utf-8"),
+                    status_code=sr.status, media_type="application/json",
+                )
+                request.state.audit_model = sr.model or "unknown"
+                await _record_normal_usage(request, response, api_type=api_type, input_tokens=input_tokens)
+                _log_selected_provider("流式汇总", False, config, payloads[i])
+                return response
+        except HTTPException as exc:
+            last_error = exc
+        except Exception as exc:
+            logger.exception("消息流式汇总 slot %s 失败", config.get("slot"))
+            last_error = HTTPException(status_code=502, detail=f"Upstream stream aggregation failed: {exc}")
+
+        if auto_switch and i < len(configs) - 1:
+            logger.warning("消息流式汇总 slot %s 失败，切换至备用", config.get("slot"))
+            continue
+        break
+    if last_error is not None:
+        raise last_error
+    raise HTTPException(status_code=502, detail="All message providers failed")
+
+
 async def forward_message_stream(request: Request, payloads: list[dict], path: str, configs: list[dict], *, api_type: str = "openai", input_tokens: int = 0):
+    request.state.audit_upstream_stream = True
     request.state.audit_model = str((payloads[0] if payloads else {}).get("model") or "unknown")
     concurrent = is_message_concurrent_enabled()
     if len(configs) >= 2:
