@@ -139,6 +139,23 @@ def extract_usage_token_counts(data: dict) -> tuple[int | None, int | None, int 
         return None
 
     input_tokens = first_count("input_tokens", "prompt_tokens")
+    # Anthropic 的 usage.input_tokens 只统计「未命中缓存」的部分，命中/写入缓存的提示词
+    # 分别记在 cache_read_input_tokens 与 cache_creation_input_tokens 中。
+    # Claude 客户端普遍开启提示词缓存，若不累加这两项，入参 token 会退化成个位数。
+    # OpenAI 的 prompt_tokens 已包含缓存命中部分（明细在 prompt_tokens_details 里），不能重复累加。
+    if usage.get("input_tokens") is not None:
+        cached = 0
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            value = usage.get(key)
+            if value is None:
+                continue
+            try:
+                cached += max(int(value), 0)
+            except (TypeError, ValueError):
+                continue
+        if cached:
+            input_tokens = (input_tokens or 0) + cached
+
     output_tokens = first_count("output_tokens", "completion_tokens")
     total_tokens = first_count("total_tokens")
     if total_tokens is None and input_tokens is not None and output_tokens is not None:

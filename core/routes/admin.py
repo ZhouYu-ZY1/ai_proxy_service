@@ -15,6 +15,7 @@ from core.config_manager import (
     get_provider_model_map,
     load_config_data,
     reset_provider_model_map,
+    sanitize_archived_provider_references,
     save_config_data,
     save_global_model_map,
     set_provider_model_map,
@@ -22,10 +23,13 @@ from core.config_manager import (
 from core.usage_stats import get_usage_stability, get_usage_stats
 from core.forward.proxy_manager import (
     DEFAULT_URL_AUTH_HEADER,
+    DIRECT_ROUTE_ID,
+    DIRECT_ROUTE_TYPE,
     SUPPORTED_PROXY_TYPES,
     normalize_url_gateway,
     proxy_manager,
     proxy_url_from_config,
+    with_default_direct_route,
     wrap_via_url_proxy,
 )
 
@@ -139,8 +143,32 @@ async def test_proxy(request: Request):
 @router.post("/api/config")
 async def update_config(request: Request):
     data = await request.json()
-    for item in data.get("proxies") or []:
+    raw_routes = data.get("proxies")
+    if raw_routes is not None and not isinstance(raw_routes, list):
+        raise HTTPException(status_code=400, detail="Proxy routes must be a list")
+    routes = with_default_direct_route(raw_routes)
+    direct_count = 0
+    enabled_count = 0
+    for item in routes:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail="Proxy route must be an object")
         proxy_type = str(item.get("type") or "").lower()
+        enabled = item.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise HTTPException(status_code=400, detail="Proxy route enabled state must be boolean")
+        item["enabled"] = enabled
+        if enabled:
+            enabled_count += 1
+        if proxy_type == DIRECT_ROUTE_TYPE:
+            direct_count += 1
+            item.clear()
+            item.update({
+                "id": DIRECT_ROUTE_ID,
+                "name": "直连",
+                "type": DIRECT_ROUTE_TYPE,
+                "enabled": enabled,
+            })
+            continue
         if proxy_type not in SUPPORTED_PROXY_TYPES:
             raise HTTPException(status_code=400, detail="Unsupported proxy type")
         if not str(item.get("server") or "").strip():
@@ -161,6 +189,12 @@ async def update_config(request: Request):
         if not 1 <= port <= 65535:
             raise HTTPException(status_code=400, detail="Proxy port is invalid")
         item["port"] = port
+    if direct_count != 1:
+        raise HTTPException(status_code=400, detail="Exactly one direct route is required")
+    if enabled_count == 0:
+        raise HTTPException(status_code=400, detail="At least one route must be enabled")
+    data["proxies"] = routes
+    sanitize_archived_provider_references(data)
     save_config_data(data)
     proxy_manager.reset()
     logger.info("配置已更新，当前激活: %s", data.get("active_provider"))
@@ -206,7 +240,9 @@ async def usage_stability(
 
 
 @router.get("/api/model-map")
-async def get_model_map_api(provider: str = None):
+async def get_model_map_api(provider: str = None, scope: str = None):
+    if scope == "global":
+        return JSONResponse(content=get_model_map())
     if provider:
         return JSONResponse(content=get_provider_model_map(provider))
     active = get_active_provider()
@@ -252,25 +288,50 @@ async def reset_model_map(provider: str = None):
     return JSONResponse(content=saved_map)
 
 
-@router.get("/api/provider-models")
-async def get_provider_models(provider: str):
-    provider_data = get_provider_by_id(provider)
-    if not provider_data:
-        raise HTTPException(status_code=404, detail=f"Provider '{provider}' not found")
-
-    base_url = provider_data.get("base_url", "").rstrip("/")
+def _provider_active_key(provider_data: dict) -> str:
     keys = provider_data.get("keys", [])
     active_index = provider_data.get("active_key_index", 0)
     if 0 <= active_index < len(keys):
         entry = keys[active_index]
-        api_key = entry["key"] if isinstance(entry, dict) else entry
+        return entry["key"] if isinstance(entry, dict) else entry
+    return ""
+
+
+def _provider_credentials(
+    *,
+    provider_id: str = "",
+    base_url: str = "",
+    api_key: str = "",
+) -> tuple[str, str, str]:
+    if provider_id:
+        provider_data = get_provider_by_id(provider_id, include_archived=True)
+        if not provider_data:
+            raise HTTPException(status_code=404, detail=f"Provider '{provider_id}' not found")
+        base_url = str(provider_data.get("base_url") or "")
+        api_key = _provider_active_key(provider_data)
+        provider_label = provider_id
     else:
-        api_key = ""
+        base_url = str(base_url or "")
+        provider_label = "未保存服务商"
+
+    base_url = base_url.strip().rstrip("/")
+    api_key = str(api_key or "").strip()
+    try:
+        parsed_url = httpx.URL(base_url)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Base URL 格式无效") from exc
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.host:
+        raise HTTPException(status_code=400, detail="Base URL 必须是有效的 HTTP(S) 地址")
 
     if not api_key:
         raise HTTPException(status_code=400, detail="该服务商未配置可用的 API Key")
 
+    return base_url, api_key, provider_label
+
+
+async def _fetch_provider_models(base_url: str, api_key: str, provider_label: str) -> dict:
     url = f"{base_url}/v1/models"
+
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get(url, headers={"Authorization": f"Bearer {api_key}"})
@@ -293,25 +354,33 @@ async def get_provider_models(provider: str):
         else:
             openai_models.append(model_id)
 
-    logger.info("服务商 %s 模型：openai=%d, anthropic=%d", provider, len(openai_models), len(anthropic_models))
-    return JSONResponse(content={
+    logger.info("服务商 %s 模型：openai=%d, anthropic=%d", provider_label, len(openai_models), len(anthropic_models))
+    return {
         "openai_models": sorted(openai_models),
         "anthropic_models": sorted(anthropic_models),
-    })
+    }
+
+
+@router.get("/api/provider-models")
+async def get_provider_models(provider: str):
+    base_url, api_key, provider_label = _provider_credentials(provider_id=provider)
+    return JSONResponse(content=await _fetch_provider_models(base_url, api_key, provider_label))
+
+
+@router.post("/api/provider-models/discover")
+async def discover_provider_models(request: Request):
+    body = await request.json()
+    base_url, api_key, provider_label = _provider_credentials(
+        provider_id=str(body.get("provider") or "").strip(),
+        base_url=body.get("base_url", ""),
+        api_key=body.get("api_key", ""),
+    )
+    return JSONResponse(content=await _fetch_provider_models(base_url, api_key, provider_label))
 
 
 MODEL_TEST_TIMEOUT = 60.0
 MODEL_TEST_PROMPT = "hi"
 OPENAI_TEST_ENDPOINTS = {"/v1/chat/completions", "/v1/responses"}
-
-
-def _provider_active_key(provider_data: dict) -> str:
-    keys = provider_data.get("keys", [])
-    active_index = provider_data.get("active_key_index", 0)
-    if 0 <= active_index < len(keys):
-        entry = keys[active_index]
-        return entry["key"] if isinstance(entry, dict) else entry
-    return ""
 
 
 def _model_test_payload(api_type: str, endpoint: str, model: str) -> dict:
@@ -365,8 +434,8 @@ async def test_provider_model(request: Request):
     api_type = str(body.get("api_type") or "openai").strip().lower()
     endpoint = str(body.get("endpoint") or "").strip()
 
-    if not provider_id or not model:
-        raise HTTPException(status_code=400, detail="provider 和 model 不能为空")
+    if not model:
+        raise HTTPException(status_code=400, detail="model 不能为空")
     if api_type not in ("openai", "anthropic"):
         raise HTTPException(status_code=400, detail="api_type must be openai or anthropic")
     if api_type == "anthropic":
@@ -374,18 +443,16 @@ async def test_provider_model(request: Request):
     elif endpoint not in OPENAI_TEST_ENDPOINTS:
         endpoint = "/v1/chat/completions"
 
-    provider_data = get_provider_by_id(provider_id)
-    if not provider_data:
-        raise HTTPException(status_code=404, detail=f"Provider '{provider_id}' not found")
-    api_key = _provider_active_key(provider_data)
-    if not api_key:
-        raise HTTPException(status_code=400, detail="该服务商未配置可用的 API Key")
-
-    url = provider_data.get("base_url", "").rstrip("/") + endpoint
+    base_url, api_key, provider_label = _provider_credentials(
+        provider_id=provider_id,
+        base_url=body.get("base_url", ""),
+        api_key=body.get("api_key", ""),
+    )
+    url = base_url + endpoint
     payload = _model_test_payload(api_type, endpoint, model)
     headers = _model_test_headers(api_type, api_key)
 
-    logger.info("开始测试服务商模型：%s / %s -> %s", provider_id, model, url)
+    logger.info("开始测试服务商模型：%s / %s -> %s", provider_label, model, url)
     started = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=MODEL_TEST_TIMEOUT) as client:
@@ -397,17 +464,17 @@ async def test_provider_model(request: Request):
                 resp = await client.post(url, json=retry_payload, headers=headers)
     except httpx.TimeoutException:
         elapsed = round((time.perf_counter() - started) * 1000)
-        logger.warning("模型测试超时：%s / %s，耗时=%dms", provider_id, model, elapsed)
+        logger.warning("模型测试超时：%s / %s，耗时=%dms", provider_label, model, elapsed)
         return JSONResponse(content={"ok": False, "latency_ms": elapsed, "message": f"请求超时（{int(MODEL_TEST_TIMEOUT)}s）"})
     except Exception as exc:
         elapsed = round((time.perf_counter() - started) * 1000)
-        logger.warning("模型测试失败：%s / %s，异常=%s", provider_id, model, repr(exc))
+        logger.warning("模型测试失败：%s / %s，异常=%s", provider_label, model, repr(exc))
         return JSONResponse(content={"ok": False, "latency_ms": elapsed, "message": f"无法连接服务商：{exc}"[:200]})
 
     elapsed = round((time.perf_counter() - started) * 1000)
     if resp.status_code >= 400:
         message = _model_test_error_message(resp)
-        logger.warning("模型测试返回 %d：%s / %s，耗时=%dms，%s", resp.status_code, provider_id, model, elapsed, message)
+        logger.warning("模型测试返回 %d：%s / %s，耗时=%dms，%s", resp.status_code, provider_label, model, elapsed, message)
         return JSONResponse(content={
             "ok": False,
             "status_code": resp.status_code,
@@ -415,7 +482,7 @@ async def test_provider_model(request: Request):
             "message": f"HTTP {resp.status_code}：{message}",
         })
 
-    logger.info("模型测试成功：%s / %s，耗时=%dms", provider_id, model, elapsed)
+    logger.info("模型测试成功：%s / %s，耗时=%dms", provider_label, model, elapsed)
     return JSONResponse(content={
         "ok": True,
         "status_code": resp.status_code,

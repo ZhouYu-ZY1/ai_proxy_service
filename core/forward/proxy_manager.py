@@ -9,7 +9,22 @@ from urllib.parse import quote
 from core.config_manager import load_config_data
 
 SUPPORTED_PROXY_TYPES = frozenset({"socks5", "http", "https", "url"})
+DIRECT_ROUTE_TYPE = "direct"
+DIRECT_ROUTE_ID = "direct"
 DEFAULT_URL_AUTH_HEADER = "x-proxy-key"
+
+
+def with_default_direct_route(items) -> list:
+    """Return configured routes, adding direct only for legacy configurations."""
+    routes = list(items) if isinstance(items, list) else []
+    if not any(isinstance(item, dict) and item.get("type") == DIRECT_ROUTE_TYPE for item in routes):
+        routes.insert(0, {
+            "id": DIRECT_ROUTE_ID,
+            "name": "直连",
+            "type": DIRECT_ROUTE_TYPE,
+            "enabled": True,
+        })
+    return routes
 
 
 @dataclass(frozen=True)
@@ -36,11 +51,14 @@ class ProxyManager:
 
     @staticmethod
     def _normalize(data: dict) -> list[ProxyRoute]:
-        routes = [ProxyRoute("direct", "DIRECT", None)]
-        for index, item in enumerate(data.get("proxies") or []):
+        routes = []
+        for index, item in enumerate(with_default_direct_route(data.get("proxies"))):
             if not isinstance(item, dict) or not item.get("enabled", True):
                 continue
             proxy_type = str(item.get("type") or "http").lower()
+            if proxy_type == DIRECT_ROUTE_TYPE:
+                routes.append(ProxyRoute(DIRECT_ROUTE_ID, "直连", None))
+                continue
             if proxy_type not in SUPPORTED_PROXY_TYPES:
                 continue
             server = str(item.get("server") or "").strip()
@@ -82,19 +100,17 @@ class ProxyManager:
             if signature != self._signature:
                 self._routes = self._normalize(data)
                 self._signature = signature
-                self._cursor %= len(self._routes)
+                self._cursor = self._cursor % len(self._routes) if self._routes else 0
             return list(self._routes)
 
     def candidates(self) -> list[ProxyRoute]:
         routes = self.routes()
+        if not routes:
+            return []
         with self._lock:
             start = self._cursor % len(routes)
             self._cursor = (start + 1) % len(routes)
-        if start == 0:
-            return routes
-        # Proxies are tried in their configured order from the selected one;
-        # direct is always the final fallback and an already-tried proxy is not retried.
-        return routes[start:] + routes[:1]
+        return routes[start:] + routes[:start]
 
     def reset(self) -> None:
         with self._lock:

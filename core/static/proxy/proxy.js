@@ -1,5 +1,15 @@
 let proxyConfig = [];
 
+function proxyDirectDefault() {
+    return {id: "direct", name: "直连", type: "direct", enabled: true};
+}
+
+function normalizeProxyConfig(items) {
+    const routes = Array.isArray(items) ? items.filter(item => item && typeof item === "object") : [];
+    if (!routes.some(route => route.type === "direct")) routes.unshift(proxyDirectDefault());
+    return routes;
+}
+
 function proxyEscape(value) {
     return String(value ?? "").replace(/[&<>'"]/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[ch]));
 }
@@ -29,19 +39,34 @@ function proxyField(index, field, value) {
         }
         renderProxyPage();
     }
-    if (field === "enabled") renderProxyPage();
+}
+
+function setProxyEnabled(index, enabled) {
+    const route = proxyConfig[index];
+    if (!route) return;
+    const enabledCount = proxyConfig.filter(item => item.enabled !== false).length;
+    if (!enabled && route.enabled !== false && enabledCount <= 1) {
+        showToast("全局至少需要保留一条启用线路", "error");
+        renderProxyPage();
+        return;
+    }
+    route.enabled = enabled;
+    renderProxyPage();
 }
 
 function proxyTypeLabel(type) {
-    return {socks5: "SOCKS5", http: "HTTP", https: "HTTPS", url: "URL 网关"}[type] || String(type || "未知").toUpperCase();
+    return {direct: "DIRECT", socks5: "SOCKS5", http: "HTTP", https: "HTTPS", url: "URL 网关"}[type] || String(type || "未知").toUpperCase();
 }
 
 function updateProxyOverview() {
     const total = proxyConfig.length;
     const enabled = proxyConfig.filter(proxy => proxy.enabled !== false).length;
-    document.getElementById("proxyCount").textContent = `${total} 条代理 · ${enabled} 条启用`;
+    const directEnabled = proxyConfig.some(proxy => proxy.type === "direct" && proxy.enabled !== false);
+    document.getElementById("proxyCount").textContent = `${total} 条线路 · ${enabled} 条启用`;
     document.getElementById("proxyTotal").textContent = total;
     document.getElementById("proxyEnabled").textContent = enabled;
+    document.getElementById("proxyDirectStatus").textContent = directEnabled ? "启用" : "关闭";
+    document.getElementById("proxyDirectNote").textContent = directEnabled ? "参与线路轮换" : "不参与线路轮换";
 }
 
 function proxyTypeOptions(type) {
@@ -77,48 +102,65 @@ function renderProxyFields(proxy, index) {
 
 function renderProxyPage() {
     const rows = document.getElementById("proxyRows");
-    const empty = document.getElementById("proxyEmpty");
     updateProxyOverview();
-    empty.style.display = proxyConfig.length ? "none" : "block";
-    rows.innerHTML = proxyConfig.map((proxy, index) => `
-        <article class="proxy-row ${proxy.enabled !== false ? "is-enabled" : "is-disabled"}" data-index="${index}">
+    rows.innerHTML = proxyConfig.map((proxy, index) => {
+        const isDirect = proxy.type === "direct";
+        return `
+        <article class="proxy-row ${isDirect ? "proxy-row-direct" : ""} ${proxy.enabled !== false ? "is-enabled" : "is-disabled"}" data-index="${index}">
             <div class="proxy-row-top">
-                <div class="proxy-order">${index + 1}</div>
-                <div class="proxy-name-wrap"><input class="proxy-name" value="${proxyEscape(proxy.name)}" placeholder="代理名称" aria-label="代理名称" onchange="proxyField(${index}, 'name', this.value)"><span class="proxy-type-badge">${proxyTypeLabel(proxy.type)}</span></div>
-                <label class="proxy-enabled"><input type="checkbox" ${proxy.enabled !== false ? "checked" : ""} onchange="proxyField(${index}, 'enabled', this.checked)"><span>启用</span></label>
+                <div class="proxy-order ${isDirect ? "proxy-order-direct" : ""}">${index + 1}</div>
+                <div class="proxy-name-wrap">${isDirect
+                    ? `<div class="proxy-name proxy-name-static">直连</div>`
+                    : `<input class="proxy-name" value="${proxyEscape(proxy.name)}" placeholder="代理名称" aria-label="代理名称" onchange="proxyField(${index}, 'name', this.value)">`
+                }<span class="proxy-type-badge">${proxyTypeLabel(proxy.type)}</span></div>
+                <label class="proxy-enabled"><input type="checkbox" ${proxy.enabled !== false ? "checked" : ""} onchange="setProxyEnabled(${index}, this.checked)"><span>启用</span></label>
                 <span class="proxy-status ${proxy.enabled !== false ? "enabled" : "disabled"}"><i></i>${proxy.enabled !== false ? "已启用" : "已停用"}</span>
                 <div class="proxy-row-actions">
                     <button class="btn btn-ghost" type="button" title="上移" onclick="moveProxy(${index}, -1)" ${index === 0 ? "disabled" : ""}>↑</button>
                     <button class="btn btn-ghost" type="button" title="下移" onclick="moveProxy(${index}, 1)" ${index === proxyConfig.length - 1 ? "disabled" : ""}>↓</button>
-                    <button class="btn btn-ghost proxy-delete" type="button" title="删除" onclick="removeProxy(${index})">×</button>
+                    ${isDirect ? "" : `<button class="btn btn-ghost proxy-delete" type="button" title="删除" onclick="removeProxy(${index})">×</button>`}
                 </div>
             </div>
-            <div class="proxy-fields ${proxy.type === "url" ? "proxy-fields-url" : ""}">
+            ${isDirect ? "" : `<div class="proxy-fields ${proxy.type === "url" ? "proxy-fields-url" : ""}">
                 ${renderProxyFields(proxy, index)}
             </div>
-            <div class="proxy-test-result" id="proxyResult-${index}" aria-live="polite"></div>
+            <div class="proxy-test-result" id="proxyResult-${index}" aria-live="polite"></div>`}
         </article>
-    `).join("");
+    `;}).join("");
 }
 
 function addProxy() { proxyConfig.push(proxyDefault(proxyConfig.length)); renderProxyPage(); }
 function moveProxy(index, direction) { const target = index + direction; if (target < 0 || target >= proxyConfig.length) return; [proxyConfig[index], proxyConfig[target]] = [proxyConfig[target], proxyConfig[index]]; renderProxyPage(); }
-function removeProxy(index) { proxyConfig.splice(index, 1); renderProxyPage(); }
+function removeProxy(index) {
+    const route = proxyConfig[index];
+    if (!route || route.type === "direct") return;
+    if (route.enabled !== false && proxyConfig.filter(item => item.enabled !== false).length <= 1) {
+        showToast("全局至少需要保留一条启用线路", "error");
+        return;
+    }
+    proxyConfig.splice(index, 1);
+    renderProxyPage();
+}
 
 async function saveProxies() {
+    if (!proxyConfig.some(route => route.enabled !== false)) {
+        showToast("全局至少需要保留一条启用线路", "error");
+        return;
+    }
     try {
         const current = await (await fetch(apiUrl("/config"))).json();
         current.proxies = proxyConfig;
         const response = await fetch(apiUrl("/config"), {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(current)});
         if (!response.ok) throw new Error(await response.text());
         const saved = await response.json();
-        proxyConfig = Array.isArray(saved.proxies) ? saved.proxies : [];
+        proxyConfig = normalizeProxyConfig(saved.proxies);
         renderProxyPage();
         showToast("代理配置已保存", "success");
     } catch (error) { showToast(`保存代理失败：${error.message}`, "error"); }
 }
 
 async function testProxy(index) {
+    if (!proxyConfig[index] || proxyConfig[index].type === "direct") return;
     const result = document.getElementById(`proxyResult-${index}`);
     result.className = "proxy-test-result pending";
     result.textContent = "正在测试连接...";
@@ -135,7 +177,7 @@ async function initProxyPage() {
         const response = await fetch(apiUrl("/config"));
         if (!response.ok) throw new Error(await response.text());
         const data = await response.json();
-        proxyConfig = Array.isArray(data.proxies) ? data.proxies : [];
+        proxyConfig = normalizeProxyConfig(data.proxies);
         renderProxyPage();
     } catch (error) { showToast(`加载代理配置失败：${error.message}`, "error"); }
 }

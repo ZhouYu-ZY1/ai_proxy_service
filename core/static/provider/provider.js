@@ -5,8 +5,11 @@ let editingRemarkProviderId = null;
 let editingRemarkKeyIndex = null;
 let currentProviderTab = 'message';
 let selectedProviderTags = [];
+let providerSearchKeyword = "";
 
 let editingModelMapProviderId = null;
+let editingModelMapDraft = null;
+let draftProviderModelMap = null;
 let fetchedProviderModels = { openai: [], anthropic: [] };
 
 const PROVIDER_TAGS = [
@@ -15,6 +18,12 @@ const PROVIDER_TAGS = [
     { value: "openai", label: "OpenAI" },
     { value: "image", label: "可生图" },
 ];
+
+function escapeHtml(text) {
+    return String(text ?? "").replace(/[&<>"']/g, ch => (
+        { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]
+    ));
+}
 
 function getKeyValue(entry) {
     return typeof entry === "object" ? entry.key : entry;
@@ -33,6 +42,11 @@ function getProviderTags(provider) {
     if (text.includes("openai") || text.includes("gpt") || text.includes("codex")) tags.push("openai");
     if (text.includes("生图")) tags.push("image");
     return tags;
+}
+
+function getProviderSortLevel(provider) {
+    const level = Number(provider?.sort_level);
+    return Number.isFinite(level) ? Math.trunc(level) : 0;
 }
 
 function getSelectedProviderTags() {
@@ -197,6 +211,35 @@ function renderModelMapForProvider(modelMap, prefix) {
         buildModelOptions(prefix, type, "other", other.model || "");
         onOtherModelModeChange(type);
     });
+}
+
+function resetProviderModelMapForm() {
+    [["openai", OPENAI_MODELS], ["anthropic", ANTHROPIC_MODELS]].forEach(([type]) => {
+        ["low", "medium", "high", "other"].forEach(tier => {
+            const comboEl = document.getElementById(`modal-combo-${type}-${tier}`);
+            if (comboEl) {
+                comboEl.querySelector("select").value = "";
+                comboEl.querySelector("input").value = "";
+                comboEl.querySelector("input").classList.remove("show");
+            }
+        });
+        const modeEl = document.getElementById(`modal-other-mode-${type}`);
+        if (modeEl) modeEl.value = "passthrough";
+        onOtherModelModeChange(type);
+    });
+}
+
+function getModelProviderRequestData() {
+    if (editingModelMapProviderId) {
+        return { provider: editingModelMapProviderId };
+    }
+    if (editingModelMapDraft) {
+        return {
+            base_url: editingModelMapDraft.baseUrl,
+            api_key: editingModelMapDraft.apiKey,
+        };
+    }
+    return {};
 }
 
 async function loadConfig() {
@@ -556,27 +599,118 @@ function providerMatchesSelectedTags(provider) {
     return selectedProviderTags.every(tag => providerTags.includes(tag));
 }
 
+// ==================== 服务商搜索（名称 / 描述模糊匹配） ====================
+
+// 空格分词，每个词都要命中才算匹配，顺序无关。
+function getProviderSearchTerms() {
+    return providerSearchKeyword.toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+function providerMatchesSearch(provider) {
+    const terms = getProviderSearchTerms();
+    if (terms.length === 0) return true;
+    const haystack = `${provider.name || ""} ${provider.description || ""}`.toLowerCase();
+    return terms.every(term => haystack.includes(term));
+}
+
+function onProviderSearchInput(value) {
+    providerSearchKeyword = value.trim();
+    const clearBtn = document.getElementById("providerSearchClear");
+    if (clearBtn) clearBtn.hidden = !value;
+    renderProviderCards();
+}
+
+function clearProviderSearch() {
+    const input = document.getElementById("providerSearchInput");
+    if (input) input.value = "";
+    onProviderSearchInput("");
+    input?.focus();
+}
+
+function onProviderSearchKeydown(event) {
+    if (event.key === "Escape") {
+        event.preventDefault();
+        clearProviderSearch();
+    }
+}
+
+// 页面片段每次路由都会重建，需把内存中的关键词回填到输入框。
+function syncProviderSearchInput() {
+    const input = document.getElementById("providerSearchInput");
+    if (input) input.value = providerSearchKeyword;
+    const clearBtn = document.getElementById("providerSearchClear");
+    if (clearBtn) clearBtn.hidden = !providerSearchKeyword;
+}
+
+function updateProviderSearchCount(matched) {
+    const countEl = document.getElementById("providerSearchCount");
+    if (!countEl) return;
+    countEl.hidden = !providerSearchKeyword;
+    countEl.textContent = providerSearchKeyword ? `${matched} 个结果` : "";
+}
+
+// 转义后再插入高亮标签，避免服务商名称/描述里的 HTML 被执行。
+function highlightProviderText(text) {
+    const raw = String(text ?? "");
+    const terms = getProviderSearchTerms();
+    if (!raw || terms.length === 0) return escapeHtml(raw);
+
+    const lower = raw.toLowerCase();
+    const ranges = [];
+    terms.forEach(term => {
+        let from = 0;
+        while (from <= lower.length - term.length) {
+            const idx = lower.indexOf(term, from);
+            if (idx < 0) break;
+            ranges.push([idx, idx + term.length]);
+            from = idx + term.length;
+        }
+    });
+    if (ranges.length === 0) return escapeHtml(raw);
+
+    // 多个词的命中区间可能重叠，先按起点排序再合并。
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged = [ranges[0]];
+    for (const [start, end] of ranges.slice(1)) {
+        const last = merged[merged.length - 1];
+        if (start <= last[1]) {
+            last[1] = Math.max(last[1], end);
+        } else {
+            merged.push([start, end]);
+        }
+    }
+
+    let html = "";
+    let cursor = 0;
+    for (const [start, end] of merged) {
+        html += escapeHtml(raw.slice(cursor, start));
+        html += `<mark class="provider-search-hit">${escapeHtml(raw.slice(start, end))}</mark>`;
+        cursor = end;
+    }
+    return html + escapeHtml(raw.slice(cursor));
+}
+
+function renderProviderTags(provider) {
+    return getProviderTags(provider)
+        .sort((a, b) => {
+            const idxA = PROVIDER_TAGS.findIndex(t => t.value === a);
+            const idxB = PROVIDER_TAGS.findIndex(t => t.value === b);
+            return idxA - idxB;
+        })
+        .map(tagValue => {
+            const tag = PROVIDER_TAGS.find(item => item.value === tagValue);
+            return tag ? `<span class="provider-tag">${tag.label}</span>` : "";
+        }).join("");
+}
+
 async function showProviderModelMapModal(providerId) {
     editingModelMapProviderId = providerId;
+    editingModelMapDraft = null;
     fetchedProviderModels = { openai: [], anthropic: [] };
     const provider = configData.providers.find(p => p.id === providerId);
     if (!provider) return;
     document.getElementById("providerModelMapModalTitle").textContent = `${provider.name} - 模型映射配置`;
-
-    [["openai", OPENAI_MODELS], ["anthropic", ANTHROPIC_MODELS]].forEach(([type]) => {
-        ["low", "medium", "high", "other"].forEach(tier => {
-            const comboEl = document.getElementById(`modal-combo-${type}-${tier}`);
-            if (comboEl) {
-                comboEl.querySelector("select").value = "";
-                comboEl.querySelector("input").value = "";
-                comboEl.querySelector("input").classList.remove("show");
-            }
-        });
-        const modeEl = document.getElementById(`modal-other-mode-${type}`);
-        if (modeEl) modeEl.value = "passthrough";
-        onOtherModelModeChange(type);
-    });
-
+    resetProviderModelMapForm();
     document.getElementById("providerModelMapModal").classList.add("show");
 
     try {
@@ -591,8 +725,47 @@ async function showProviderModelMapModal(providerId) {
     await doFetchProviderModels().catch(() => {});
 }
 
+async function showDraftProviderModelMap() {
+    const baseUrl = document.getElementById("providerBaseUrl").value.trim();
+    const apiKey = document.getElementById("providerApiKey").value.trim();
+    if (!baseUrl || !apiKey) {
+        showToast("请先填写 Base URL 和 API Key", "error");
+        return;
+    }
+    try {
+        const parsed = new URL(baseUrl);
+        if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error();
+    } catch (e) {
+        showToast("Base URL 必须是有效的 HTTP(S) 地址", "error");
+        return;
+    }
+
+    editingModelMapProviderId = null;
+    editingModelMapDraft = { baseUrl, apiKey };
+    fetchedProviderModels = { openai: [], anthropic: [] };
+    const name = document.getElementById("providerName").value.trim() || "未保存服务商";
+    document.getElementById("providerModelMapModalTitle").textContent = `${name} - 模型映射配置（草稿）`;
+    resetProviderModelMapForm();
+    document.getElementById("providerModelMapModal").classList.add("show");
+
+    try {
+        if (draftProviderModelMap) {
+            renderModelMapForProvider(draftProviderModelMap, "modal");
+        } else {
+            const resp = await fetch(apiUrl("/model-map?scope=global"));
+            if (!resp.ok) throw new Error(await resp.text());
+            renderModelMapForProvider(await resp.json(), "modal");
+        }
+    } catch (e) {
+        showToast("加载模型映射失败: " + e.message, "error");
+        return;
+    }
+
+    await doFetchProviderModels().catch(() => {});
+}
+
 async function saveProviderModelMap() {
-    if (!editingModelMapProviderId) return;
+    if (!editingModelMapProviderId && !editingModelMapDraft) return;
     const newMap = {
         openai: {
             low: getModelValue("modal", "openai", "low"),
@@ -612,6 +785,13 @@ async function saveProviderModelMap() {
             showToast(`${type === "openai" ? "OpenAI" : "Anthropic"} 选择统一使用指定模型时，必须填写目标模型`, "error");
             return;
         }
+    }
+    if (editingModelMapDraft) {
+        draftProviderModelMap = newMap;
+        document.getElementById("providerDraftModelMapStatus").textContent = "已配置模型映射";
+        renderModelMapForProvider(newMap, "modal");
+        showToast("模型映射已保存到本地草稿", "success");
+        return;
     }
     try {
         const resp = await fetch(apiUrl(`/model-map?provider=${encodeURIComponent(editingModelMapProviderId)}`), {
@@ -636,8 +816,21 @@ async function saveProviderModelMap() {
 }
 
 async function resetProviderModelMap() {
-    if (!editingModelMapProviderId) return;
+    if (!editingModelMapProviderId && !editingModelMapDraft) return;
     if (!confirm("确定要重置为全局默认映射吗？")) return;
+    if (editingModelMapDraft) {
+        try {
+            const resp = await fetch(apiUrl("/model-map?scope=global"));
+            if (!resp.ok) throw new Error(await resp.text());
+            draftProviderModelMap = null;
+            document.getElementById("providerDraftModelMapStatus").textContent = "使用全局默认映射";
+            renderModelMapForProvider(await resp.json(), "modal");
+            showToast("草稿已重置为全局默认映射", "success");
+        } catch (e) {
+            showToast("重置失败: " + e.message, "error");
+        }
+        return;
+    }
     try {
         const resp = await fetch(apiUrl(`/model-map/reset?provider=${encodeURIComponent(editingModelMapProviderId)}`), { method: "POST" });
         if (!resp.ok) throw new Error(await resp.text());
@@ -654,7 +847,11 @@ async function resetProviderModelMap() {
 }
 
 async function doFetchProviderModels() {
-    const resp = await fetch(apiUrl(`/provider-models?provider=${encodeURIComponent(editingModelMapProviderId)}`));
+    const resp = await fetch(apiUrl("/provider-models/discover"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(getModelProviderRequestData()),
+    });
     if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
         throw new Error(err.detail || resp.statusText);
@@ -675,7 +872,7 @@ async function doFetchProviderModels() {
 }
 
 async function fetchProviderModels() {
-    if (!editingModelMapProviderId) return;
+    if (!editingModelMapProviderId && !editingModelMapDraft) return;
     const btn = document.getElementById("fetchProviderModelsBtn");
     btn.disabled = true;
     btn.textContent = "获取中...";
@@ -696,9 +893,7 @@ const BATCH_TEST_CONCURRENCY = 3;
 let batchTestRunning = false;
 
 function escapeModelText(text) {
-    return String(text).replace(/[&<>"']/g, ch => (
-        { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]
-    ));
+    return escapeHtml(text);
 }
 
 function getOpenaiTestEndpoint() {
@@ -715,7 +910,7 @@ async function requestModelTest(type, model) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-            provider: editingModelMapProviderId,
+            ...getModelProviderRequestData(),
             model,
             api_type: type,
             endpoint: type === "openai" ? getOpenaiTestEndpoint() : "/v1/messages",
@@ -729,7 +924,7 @@ async function requestModelTest(type, model) {
 }
 
 async function testTierModel(type, tier) {
-    if (!editingModelMapProviderId) return;
+    if (!editingModelMapProviderId && !editingModelMapDraft) return;
     const model = getModelValue("modal", type, tier);
     if (!model) {
         showToast(`${TIER_LABELS[tier]} 未配置模型`, "error");
@@ -782,10 +977,11 @@ function collectBatchTestModels() {
 }
 
 function showBatchModelTestModal() {
-    if (!editingModelMapProviderId) return;
+    if (!editingModelMapProviderId && !editingModelMapDraft) return;
     const provider = configData?.providers?.find(p => p.id === editingModelMapProviderId);
+    const draftName = document.getElementById("providerName")?.value.trim();
     document.getElementById("batchModelTestTitle").textContent =
-        `批量测试模型${provider ? " - " + provider.name : ""}`;
+        `批量测试模型${provider ? " - " + provider.name : (draftName ? " - " + draftName + "（草稿）" : "")}`;
     document.getElementById("batchTestEndpoint").value = getOpenaiTestEndpoint();
 
     const groups = collectBatchTestModels();
@@ -955,7 +1151,9 @@ function renderProviderCards() {
     const list = document.getElementById("providerList");
     list.innerHTML = "";
     const sorted = [...configData.providers]
+        .filter(provider => currentProviderTab === 'archive' ? !!provider.archived : !provider.archived)
         .filter(providerMatchesSelectedTags)
+        .filter(providerMatchesSearch)
         .sort((a, b) => {
             if (currentProviderTab === 'image') {
                 const slotA = activeImageIds.indexOf(a.id);
@@ -981,10 +1179,17 @@ function renderProviderCards() {
             }
             if (a.id === activeId) return -1;
             if (b.id === activeId) return 1;
-            return (a.sort_level ?? 0) - (b.sort_level ?? 0);
+            return getProviderSortLevel(b) - getProviderSortLevel(a);
         });
+    updateProviderSearchCount(sorted.length);
     if (sorted.length === 0) {
-        list.innerHTML = '<div class="provider-empty">没有匹配当前标签的服务商</div>';
+        if (providerSearchKeyword) {
+            list.innerHTML = `<div class="provider-empty">没有名称或描述匹配「${escapeHtml(providerSearchKeyword)}」的服务商</div>`;
+        } else {
+            list.innerHTML = currentProviderTab === 'archive'
+                ? '<div class="provider-empty">归档列表为空</div>'
+                : '<div class="provider-empty">没有匹配当前标签的服务商</div>';
+        }
         return;
     }
     sorted.forEach(provider => {
@@ -996,6 +1201,39 @@ function renderProviderCards() {
             : isActiveImage;
         const card = document.createElement("div");
         card.className = "provider-card" + (isActive ? " active" : "");
+
+        if (currentProviderTab === 'archive') {
+            const tagHtml = renderProviderTags(provider);
+            const keyCount = (provider.keys || []).length;
+            card.className += " archived";
+            card.innerHTML = `
+                <div class="card-header">
+                    <div class="card-title-block">
+                        <div class="name">${highlightProviderText(provider.name)}</div>
+                        ${tagHtml ? `<div class="provider-tags">${tagHtml}</div>` : ""}
+                    </div>
+                    <div class="card-header-right">
+                        <div class="provider-level-badge">等级 ${getProviderSortLevel(provider)}</div>
+                        <div class="badge">已归档</div>
+                    </div>
+                </div>
+                ${provider.description ? `<div class="provider-desc">${highlightProviderText(provider.description)}</div>` : ""}
+                <div class="url">${provider.base_url}</div>
+                <div class="archive-summary">保留 ${keyCount} 个 Key · ${provider.model_map ? "已配置独立模型映射" : "使用全局模型映射"}</div>
+                <div class="card-actions">
+                    <div class="card-action-section card-management">
+                        <span class="card-action-label">管理</span>
+                        <div class="management-buttons">
+                            <button class="btn btn-outline" onclick="event.stopPropagation(); showProviderModelMapModal('${provider.id}')">模型映射</button>
+                            <button class="btn btn-primary" onclick="event.stopPropagation(); restoreProvider('${provider.id}')">恢复</button>
+                            <button class="btn btn-ghost delete-provider" onclick="event.stopPropagation(); deleteArchivedProvider('${provider.id}')">永久删除</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+            list.appendChild(card);
+            return;
+        }
 
         let keysHtml = "";
         (provider.keys || []).forEach((entry, idx) => {
@@ -1034,16 +1272,7 @@ function renderProviderCards() {
             `;
         });
 
-        const tagHtml = getProviderTags(provider)
-            .sort((a, b) => {
-                const idxA = PROVIDER_TAGS.findIndex(t => t.value === a);
-                const idxB = PROVIDER_TAGS.findIndex(t => t.value === b);
-                return idxA - idxB;
-            })
-            .map(tagValue => {
-                const tag = PROVIDER_TAGS.find(item => item.value === tagValue);
-                return tag ? `<span class="provider-tag">${tag.label}</span>` : "";
-            }).join("");
+        const tagHtml = renderProviderTags(provider);
 
         let slotAssignmentHtml;
         if (currentProviderTab === 'message') {
@@ -1112,14 +1341,15 @@ function renderProviderCards() {
         card.innerHTML = `
             <div class="card-header">
                 <div class="card-title-block">
-                    <div class="name">${provider.name}</div>
+                    <div class="name">${highlightProviderText(provider.name)}</div>
                     ${tagHtml ? `<div class="provider-tags">${tagHtml}</div>` : ""}
                 </div>
                 <div class="card-header-right">
+                    <div class="provider-level-badge">等级 ${getProviderSortLevel(provider)}</div>
                     <div class="badge">${badgeText}</div>
                 </div>
             </div>
-            ${provider.description ? `<div class="provider-desc">${provider.description}</div>` : ""}
+            ${provider.description ? `<div class="provider-desc">${highlightProviderText(provider.description)}</div>` : ""}
             <div class="url">${provider.base_url}</div>
             ${imageModelHtml}
             <div class="key-list">${keysHtml || '<div style="color:#94a3b8;font-size:13px;text-align:center;padding:16px;">暂无 API Key</div>'}</div>
@@ -1131,7 +1361,7 @@ function renderProviderCards() {
                         <button class="btn btn-outline" onclick="event.stopPropagation(); showAddKeyModal('${provider.id}')">+ Key</button>
                         <button class="btn btn-outline" onclick="event.stopPropagation(); showEditProviderModal('${provider.id}')">编辑</button>
                         <button class="btn btn-outline" onclick="event.stopPropagation(); showProviderModelMapModal('${provider.id}')">模型映射</button>
-                        <button class="btn btn-ghost delete-provider" onclick="event.stopPropagation(); removeProvider('${provider.id}')">删除</button>
+                        <button class="btn btn-ghost delete-provider" onclick="event.stopPropagation(); archiveProvider('${provider.id}')">归档</button>
                     </div>
                 </div>
             </div>
@@ -1192,11 +1422,17 @@ async function selectImageKey(providerId, keyIndex, slot) {
 
 function showAddProviderModal() {
     editingProviderId = null;
+    editingModelMapProviderId = null;
+    editingModelMapDraft = null;
+    draftProviderModelMap = null;
     document.getElementById("providerModalTitle").textContent = "添加服务商";
     document.getElementById("providerName").value = "";
     document.getElementById("providerId").value = "";
     document.getElementById("providerId").disabled = false;
     document.getElementById("providerBaseUrl").value = "";
+    document.getElementById("providerApiKey").value = "";
+    document.getElementById("providerApiKeyGroup").hidden = false;
+    document.getElementById("providerDraftModelMapStatus").textContent = "";
     document.getElementById("providerDescription").value = "";
     document.getElementById("providerSortLevel").value = "0";
     setProviderTagChecks([]);
@@ -1208,11 +1444,15 @@ function showEditProviderModal(id) {
     const provider = configData.providers.find(p => p.id === id);
     if (!provider) return;
     editingProviderId = id;
+    editingModelMapDraft = null;
+    draftProviderModelMap = null;
     document.getElementById("providerModalTitle").textContent = "编辑服务商";
     document.getElementById("providerName").value = provider.name;
     document.getElementById("providerId").value = provider.id;
     document.getElementById("providerId").disabled = true;
     document.getElementById("providerBaseUrl").value = provider.base_url;
+    document.getElementById("providerApiKey").value = "";
+    document.getElementById("providerApiKeyGroup").hidden = true;
     document.getElementById("providerDescription").value = provider.description || "";
     document.getElementById("providerSortLevel").value = provider.sort_level ?? 0;
     setProviderTagChecks(getProviderTags(provider));
@@ -1224,6 +1464,7 @@ async function saveProvider() {
     const name = document.getElementById("providerName").value.trim();
     const id = document.getElementById("providerId").value.trim();
     const baseUrl = document.getElementById("providerBaseUrl").value.trim();
+    const apiKey = document.getElementById("providerApiKey").value.trim();
     const description = document.getElementById("providerDescription").value.trim() || null;
     const sortLevel = parseInt(document.getElementById("providerSortLevel").value, 10) || 0;
     const tags = getSelectedProviderTags();
@@ -1251,34 +1492,56 @@ async function saveProvider() {
             id, name, base_url: baseUrl,
             description,
             tags,
-            keys: [],
+            keys: apiKey ? [{ key: apiKey, remark: "key1" }] : [],
             active_key_index: 0,
             sort_level: sortLevel,
-            process_system_prompt: processSystemPrompt
+            process_system_prompt: processSystemPrompt,
+            ...(draftProviderModelMap ? { model_map: draftProviderModelMap } : {}),
         });
     }
     closeModal("providerModal");
     await saveConfig(configData);
 }
 
-async function removeProvider(id) {
-    if (!confirm("确定删除该服务商？")) return;
-    configData.providers = configData.providers.filter(p => p.id !== id);
+function removeProviderFromActiveConfig(id) {
     if (configData.active_provider === id) {
-        configData.active_provider = configData.providers.length > 0 ? configData.providers[0].id : "";
+        configData.active_provider = "";
     }
     if (configData.active_image_provider === id) {
-        configData.active_image_provider = configData.providers.length > 0 ? configData.providers[0].id : "";
+        configData.active_image_provider = "";
     }
-    if (Array.isArray(configData.active_openai_providers)) {
-        configData.active_openai_providers = configData.active_openai_providers.filter(cfg => cfg.provider_id !== id);
+    for (const key of [
+        "active_openai_providers",
+        "active_anthropic_providers",
+        "active_image_providers",
+        "active_message_providers",
+    ]) {
+        if (Array.isArray(configData[key])) {
+            configData[key] = configData[key].filter(cfg => cfg.provider_id !== id);
+        }
     }
-    if (Array.isArray(configData.active_anthropic_providers)) {
-        configData.active_anthropic_providers = configData.active_anthropic_providers.filter(cfg => cfg.provider_id !== id);
-    }
-    if (Array.isArray(configData.active_image_providers)) {
-        configData.active_image_providers = configData.active_image_providers.filter(cfg => cfg.provider_id !== id);
-    }
+}
+
+async function archiveProvider(id) {
+    const provider = configData.providers.find(p => p.id === id);
+    if (!provider || !confirm(`确定归档服务商“${provider.name}”？归档后将从所有 Slot 中移除。`)) return;
+    provider.archived = true;
+    removeProviderFromActiveConfig(id);
+    await saveConfig(configData);
+}
+
+async function restoreProvider(id) {
+    const provider = configData.providers.find(p => p.id === id && p.archived);
+    if (!provider) return;
+    delete provider.archived;
+    await saveConfig(configData);
+}
+
+async function deleteArchivedProvider(id) {
+    const provider = configData.providers.find(p => p.id === id && p.archived);
+    if (!provider || !confirm(`永久删除服务商“${provider.name}”？其 Key 和模型映射也会被删除，此操作不可恢复。`)) return;
+    removeProviderFromActiveConfig(id);
+    configData.providers = configData.providers.filter(p => p.id !== id);
     await saveConfig(configData);
 }
 
@@ -1353,7 +1616,11 @@ document.querySelectorAll(".modal-overlay:not([data-static])").forEach(overlay =
 });
 
 function initProviderPage() {
-    document.querySelector('.inline-tab[data-tab="message"]')?.classList.add('active');
+    currentProviderTab = 'message';
+    document.querySelectorAll('.inline-tab').forEach(el => {
+        el.classList.toggle('active', el.dataset.tab === 'message');
+    });
+    syncProviderSearchInput();
     if (!configData) return loadConfig();
     render();
 }

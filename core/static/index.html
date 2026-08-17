@@ -101,12 +101,20 @@
                 <label>Base URL</label>
                 <input type="text" id="providerBaseUrl" placeholder="https://api.example.com">
             </div>
+            <div class="form-group" id="providerApiKeyGroup">
+                <label>API Key</label>
+                <input type="password" id="providerApiKey" placeholder="sk-xxxxxxxxxxxxxxxx" autocomplete="off">
+                <div class="provider-draft-actions">
+                    <button class="btn btn-outline" type="button" onclick="showDraftProviderModelMap()">模型映射与测试</button>
+                    <span class="provider-draft-status" id="providerDraftModelMapStatus"></span>
+                </div>
+            </div>
             <div class="form-group">
                 <label>描述（可选）</label>
                 <input type="text" id="providerDescription" placeholder="服务商描述信息">
             </div>
             <div class="form-group">
-                <label>排序等级（数字越小越靠前，支持负数）</label>
+                <label>排序等级（数字越大越靠前）</label>
                 <input type="number" id="providerSortLevel" placeholder="0" value="0">
             </div>
             <div class="form-group">

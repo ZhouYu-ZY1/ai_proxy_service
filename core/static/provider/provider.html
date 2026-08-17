@@ -40,7 +40,18 @@
     <div class="inline-tabs">
         <button class="inline-tab active" data-tab="message" onclick="switchProviderTab('message')">💬 消息</button>
         <button class="inline-tab" data-tab="image" onclick="switchProviderTab('image')">🖼 生图</button>
+        <button class="inline-tab" data-tab="archive" onclick="switchProviderTab('archive')">归档</button>
     </div>
+    <div class="provider-search">
+        <span class="provider-search-icon">🔍</span>
+        <input type="text" id="providerSearchInput" placeholder="搜索名称 / 描述"
+               autocomplete="off" spellcheck="false" aria-label="搜索服务商名称或描述"
+               oninput="onProviderSearchInput(this.value)"
+               onkeydown="onProviderSearchKeydown(event)">
+        <button class="provider-search-clear" id="providerSearchClear" hidden
+                title="清除搜索" aria-label="清除搜索" onclick="clearProviderSearch()">&#10005;</button>
+    </div>
+    <span class="provider-search-count" id="providerSearchCount" hidden></span>
     <div class="provider-filter-bar" id="providerFilterBar"></div>
 </div>
 <div class="provider-list" id="providerList"></div>

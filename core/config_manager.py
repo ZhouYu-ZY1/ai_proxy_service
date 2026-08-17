@@ -15,6 +15,32 @@ def save_config_data(data: dict):
     save_config(data)
 
 
+def sanitize_archived_provider_references(data: dict) -> dict:
+    """Remove archived providers from every active-provider reference."""
+    active_ids = {
+        provider.get("id")
+        for provider in data.get("providers", [])
+        if provider.get("id") and not provider.get("archived", False)
+    }
+
+    for key in (
+        "active_openai_providers",
+        "active_anthropic_providers",
+        "active_image_providers",
+        "active_message_providers",
+    ):
+        if isinstance(data.get(key), list):
+            data[key] = [
+                item for item in data[key]
+                if isinstance(item, dict) and item.get("provider_id") in active_ids
+            ]
+
+    for key in ("active_provider", "active_image_provider"):
+        if data.get(key) not in active_ids:
+            data[key] = ""
+    return data
+
+
 def normalize_model_map(model_map: dict | None) -> dict:
     """Return a runtime-safe model map while preserving existing fields."""
     normalized = dict(model_map) if isinstance(model_map, dict) else {}
@@ -95,7 +121,7 @@ def get_provider_model_map(provider_id: str = None) -> dict:
     data = load_config_data()
 
     if provider_id:
-        provider = get_provider_by_id(provider_id, data)
+        provider = get_provider_by_id(provider_id, data, include_archived=True)
         if provider and provider.get("model_map"):
             return normalize_model_map(provider["model_map"])
 
@@ -136,11 +162,19 @@ def reset_provider_model_map(provider_id: str):
     save_config_data(data)
 
 
-def get_provider_by_id(provider_id: str, data: dict = None) -> dict | None:
+def get_provider_by_id(
+    provider_id: str,
+    data: dict = None,
+    *,
+    include_archived: bool = False,
+) -> dict | None:
     if data is None:
         data = load_config_data()
     for provider in data.get("providers", []):
-        if provider["id"] == provider_id:
+        if (
+            provider["id"] == provider_id
+            and (include_archived or not provider.get("archived", False))
+        ):
             return provider
     return None
 
@@ -149,7 +183,7 @@ def get_active_provider() -> dict | None:
     data = load_config_data()
     active_id = data.get("active_provider")
     for provider in data.get("providers", []):
-        if provider["id"] == active_id:
+        if provider["id"] == active_id and not provider.get("archived", False):
             return provider
     return None
 
@@ -236,7 +270,7 @@ def get_active_image_provider() -> dict | None:
     data = load_config_data()
     active_id = data.get("active_image_provider")
     for provider in data.get("providers", []):
-        if provider["id"] == active_id:
+        if provider["id"] == active_id and not provider.get("archived", False):
             return provider
     return None
 
