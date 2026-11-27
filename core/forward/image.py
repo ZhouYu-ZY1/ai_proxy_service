@@ -10,7 +10,8 @@ from fastapi import HTTPException, Request
 from fastapi.responses import Response
 
 from core.config import IMAGE_REQUEST_TIMEOUT, UPSTREAM_CONNECT_TIMEOUT, UPSTREAM_POOL_TIMEOUT
-from core.config_manager import get_active_base_url_and_key, get_active_image_provider_configs
+from core.config_manager import get_active_base_url_and_key, get_active_image_provider_configs, get_request_base_url_and_key
+from core.key_rotation import provider_key_rotation
 from core.forward.backup import _backup_image_response
 from core.forward.http_client import (
     _build_forward_headers,
@@ -35,6 +36,7 @@ class ImageTaskState:
     task_id: str
     future: asyncio.Future
     created_at: datetime = field(default_factory=datetime.now)
+    actual_model: str | None = None
 
 
 def _consume_future_exception(future: asyncio.Future):
@@ -94,6 +96,15 @@ def _fail_image_task(state: ImageTaskState, exc: Exception):
     if not state.future.done():
         state.future.add_done_callback(_consume_future_exception)
         state.future.set_exception(exc)
+
+
+async def _image_task_response(request: Request, state: ImageTaskState) -> Response:
+    try:
+        status_code, content, media_type = await state.future
+    finally:
+        if state.actual_model is not None:
+            request.state.audit_model = state.actual_model
+    return Response(content=content, status_code=status_code, media_type=media_type)
 
 
 def _ensure_task_id(payload: dict) -> str:
@@ -166,15 +177,22 @@ async def _try_dual_configs(
 # Single-request helpers
 # ---------------------------------------------------------------------------
 
+def _image_payload_for_config(payload: dict, config: dict) -> dict:
+    if config.get("model"):
+        return {**payload, "model": config["model"]}
+    return dict(payload)
+
+
 async def _post_image_payload(request: Request, payload: dict, path: str, config: dict) -> httpx.Response:
+    request.state.audit_model = str(payload.get("model") or "unknown")
     base_url = config["base_url"]
-    api_key = config["api_key"]
+    api_key = provider_key_rotation.select(request, config.get("provider"), config["api_key"])
     target_url = _build_target_url(base_url, path)
     headers = _build_forward_headers(request, api_key)
     logger.info(
-        "转发图像请求至 %s，密钥 %s slot=%s 任务ID=%s",
+        "转发图像请求至 %s，密钥 %s slot=%s 任务ID=%s model=%s",
         base_url,
-        _mask_key(api_key), config.get("slot"), payload.get("task_id"),
+        _mask_key(api_key), config.get("slot"), payload.get("task_id"), payload.get("model"),
     )
     return await get_http_client().post(
         target_url,
@@ -194,17 +212,19 @@ async def _run_image_generation_branch(request: Request, payload: dict, path: st
     return response
 
 
-async def _post_image_form(body: bytes, content_type: str, payload: dict, path: str, config: dict) -> httpx.Response:
+async def _post_image_form(body: bytes, content_type: str, payload: dict, path: str, config: dict, *, request: Request | None = None) -> httpx.Response:
+    if request is not None:
+        request.state.audit_model = str(payload.get("model") or "unknown")
     base_url = config["base_url"]
-    api_key = config["api_key"]
+    api_key = provider_key_rotation.select(request, config.get("provider"), config["api_key"])
     target_url = _build_target_url(base_url, path)
     headers = {"Content-Type": content_type}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     logger.info(
-        "转发图像分片请求至 %s，密钥 %s slot=%s 任务ID=%s",
+        "转发图像分片请求至 %s，密钥 %s slot=%s 任务ID=%s model=%s",
         base_url,
-        _mask_key(api_key), config.get("slot"), payload.get("task_id"),
+        _mask_key(api_key), config.get("slot"), payload.get("task_id"), payload.get("model"),
     )
     response = await get_http_client().post(
         target_url,
@@ -237,20 +257,23 @@ async def _forward_dual_image_normal(
     if state is None:
         state, created = await get_or_create_image_task(task_id)
     if not created:
-        status_code, content, media_type = await state.future
-        return Response(content=content, status_code=status_code, media_type=media_type)
+        return await _image_task_response(request, state)
 
     async def _post(config: dict) -> httpx.Response:
-        branch_payload = {**payload, "task_id": f"{task_id}_{config['slot']}"}
-        if config.get("model"):
-            branch_payload["model"] = config["model"]
+        branch_payload = _image_payload_for_config(payload, config)
+        branch_payload["task_id"] = f"{task_id}_{config['slot']}"
+        state.actual_model = str(branch_payload.get("model") or "unknown")
         return await _run_image_generation_branch(request, branch_payload, path, config)
 
     try:
-        return await _try_dual_configs(configs, _post, error_label="image")
+        result = await _try_dual_configs(configs, _post, error_label="image")
     except HTTPException as exc:
         _fail_image_task(state, exc)
         raise
+    # 成功时必须 resolve future，否则去重跟随者会一直 await 到 TTL 过期报 504。
+    # 跟随者按 (status_code, content, media_type) 三元组解包。
+    _complete_image_task(state, (result.status_code, result.body, result.media_type))
+    return result
 
 
 async def forward_image_normal(request: Request, payload: dict, path: str, *, getter=get_active_base_url_and_key):
@@ -259,15 +282,13 @@ async def forward_image_normal(request: Request, payload: dict, path: str, *, ge
         task_id = _ensure_task_id(payload)
         state = await get_existing_image_task(task_id)
         if state:
-            status_code, content, media_type = await state.future
-            return Response(content=content, status_code=status_code, media_type=media_type)
+            return await _image_task_response(request, state)
         if image_semaphore.locked():
             logger.warning("图像并发数已达上限")
             raise HTTPException(status_code=429, detail="Image tasks are busy, please retry later")
         state, created = await get_or_create_image_task(task_id)
         if not created:
-            status_code, content, media_type = await state.future
-            return Response(content=content, status_code=status_code, media_type=media_type)
+            return await _image_task_response(request, state)
     else:
         state, created = None, True
         if image_semaphore.locked():
@@ -276,8 +297,12 @@ async def forward_image_normal(request: Request, payload: dict, path: str, *, ge
     async with image_semaphore:
         if len(configs) >= 2:
             return await _forward_dual_image_normal(request, payload, path, configs, state=state, created=created)
-        base_url, api_key = getter()
-        config = {"base_url": base_url, "api_key": api_key, "slot": 1}
+        if configs:
+            config = configs[0]
+        else:
+            base_url, api_key = get_request_base_url_and_key(request, getter)
+            config = {"base_url": base_url, "api_key": api_key, "slot": 1}
+        payload = _image_payload_for_config(payload, config)
         try:
             response = await _post_image_payload(request, payload, path, config)
         except httpx.PoolTimeout as exc:
@@ -297,21 +322,20 @@ async def forward_image_normal(request: Request, payload: dict, path: str, *, ge
         )
 
 
-async def _forward_dual_image_form(body: bytes, content_type: str, payload: dict, path: str, configs: list[dict]):
+async def _forward_dual_image_form(body: bytes, content_type: str, payload: dict, path: str, configs: list[dict], *, request: Request | None = None):
     base_task_id = _ensure_task_id(payload)
     boundary = _multipart_boundary(content_type)
     if not boundary:
         raise HTTPException(status_code=400, detail="Multipart boundary is required")
 
     async def _post(config: dict) -> httpx.Response:
-        branch_payload = {**payload, "task_id": f"{base_task_id}_{config['slot']}"}
-        if config.get("model"):
-            branch_payload["model"] = config["model"]
+        branch_payload = _image_payload_for_config(payload, config)
+        branch_payload["task_id"] = f"{base_task_id}_{config['slot']}"
         branch_body = _multipart_with_overrides(body, boundary, {
             "task_id": branch_payload["task_id"],
             "model": branch_payload["model"],
         })
-        return await _post_image_form(branch_body, content_type, branch_payload, path, config)
+        return await _post_image_form(branch_body, content_type, branch_payload, path, config, request=request)
 
     return await _try_dual_configs(configs, _post, error_label="image edit")
 
@@ -328,17 +352,21 @@ async def forward_image_form(request: Request, path: str, *, getter=get_active_b
                 "model": _extract_multipart_field(body, "model") or "image-edit",
                 "task_id": _extract_multipart_field(body, "task_id"),
             }
-            request.state.audit_model = str(payload["model"])
-            logger.info(
-                "转发图像分片载荷 model=%s 任务ID=%s 体长度=%d",
-                payload["model"], payload["task_id"], len(body),
-            )
             configs = get_active_image_provider_configs()
             if len(configs) >= 2:
-                return await _forward_dual_image_form(body, content_type, payload, path, configs)
-            base_url, api_key = getter()
-            config = {"base_url": base_url, "api_key": api_key, "slot": 1}
-            response = await _post_image_form(body, content_type, payload, path, config)
+                return await _forward_dual_image_form(body, content_type, payload, path, configs, request=request)
+            if configs:
+                config = configs[0]
+            else:
+                base_url, api_key = get_request_base_url_and_key(request, getter)
+                config = {"base_url": base_url, "api_key": api_key, "slot": 1}
+            payload = _image_payload_for_config(payload, config)
+            if config.get("model"):
+                boundary = _multipart_boundary(content_type)
+                if not boundary:
+                    raise HTTPException(status_code=400, detail="Multipart boundary is required")
+                body = _multipart_with_overrides(body, boundary, {"model": payload["model"]})
+            response = await _post_image_form(body, content_type, payload, path, config, request=request)
         except httpx.PoolTimeout as exc:
             logger.error("上游连接池超时：%s", exc)
             raise HTTPException(status_code=503, detail="Upstream connection pool is busy") from exc

@@ -134,6 +134,7 @@ def merge_sse_response(chunks: list[bytes], api_type: str, path: str) -> dict | 
 
 async def collect_stream_as_json(
     upstream_cm, response, *, api_type: str, path: str, request=None, input_tokens: int = 0,
+    idle_timeout: float | None = None,
 ) -> dict:
     """Consume an already-open upstream SSE response and reconstruct a normal JSON body."""
     chunks = list(getattr(response, "_prefetched_chunks", None) or [])
@@ -145,7 +146,7 @@ async def collect_stream_as_json(
     try:
         while True:
             try:
-                chunk = await _next_stream_chunk(stream_iter)
+                chunk = await _next_stream_chunk(stream_iter, idle_timeout)
             except StreamIdleTimeout as exc:
                 raise HTTPException(status_code=504, detail="Upstream stream became idle while aggregating response") from exc
             if chunk is None:

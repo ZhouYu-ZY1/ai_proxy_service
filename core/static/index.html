@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AI Proxy Service - 配置管理</title>
     <script>
+        window.APP_ASSET_VERSION = "20261027-usage-chinese-units";
         window.APP_BASE_PATH = (() => {
             const path = window.location.pathname || "";
             const adminIdx = path.lastIndexOf("/admin");
@@ -129,6 +130,13 @@
             <div class="form-group form-group-inline">
                 <label for="providerProcessSystemPrompt">处理系统提示词</label>
                 <input type="checkbox" id="providerProcessSystemPrompt">
+            </div>
+            <div class="form-group">
+                <div class="form-group-inline">
+                    <label for="providerKeyRotationEnabled">轮换 API Key</label>
+                    <input type="checkbox" id="providerKeyRotationEnabled" aria-describedby="providerKeyRotationHint">
+                </div>
+                <div class="provider-draft-status" id="providerKeyRotationHint">开启后仅此服务商按 Key 列表顺序轮询；只有一个 Key 时保持不变。关闭时使用手动选中的 Key。</div>
             </div>
             <div class="modal-actions">
                 <button class="btn btn-outline" onclick="closeModal('providerModal')">取消</button>
@@ -338,7 +346,7 @@
 
     <div class="toast" id="toast"></div>
     <script>
-        document.write(`<script src="${window.APP_BASE_PATH}/static/comm/common.js"><\/script>`);
+        document.write(`<script src="${window.APP_BASE_PATH}/static/comm/common.js?v=${window.APP_ASSET_VERSION}"><\/script>`);
     </script>
 </body>
 </html>

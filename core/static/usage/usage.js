@@ -1,6 +1,6 @@
 function formatNumber(value, digits = 0) { return Number(value || 0).toLocaleString("zh-CN", { minimumFractionDigits: digits, maximumFractionDigits: digits }); }
 function formatLatency(value) { return value == null ? "-" : `${formatNumber(value)} ms`; }
-function formatTokenNumber(value) { const num = Number(value || 0); return num < 1000 ? formatNumber(num) : num < 1000000 ? `${formatNumber(num / 1000, 2)}K` : `${formatNumber(num / 1000000, 2)}M`; }
+function formatTokenNumber(value) { const num = Number(value || 0); return num < 10000 ? formatNumber(num) : num < 100000000 ? `${formatNumber(num / 10000, 2)}万` : `${formatNumber(num / 100000000, 2)}亿`; }
 function formatUsageTime(value) { const date = new Date(value); return value && !Number.isNaN(date.getTime()) ? date.toLocaleString("zh-CN") : "-"; }
 function formatRequestTokens(item) {
     if (item.input_tokens == null && item.output_tokens == null && item.total_tokens == null) return "-";

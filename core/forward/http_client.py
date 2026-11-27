@@ -140,6 +140,135 @@ def _json_bytes(data: dict) -> bytes:
     return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 
+def _tool_use_fingerprint(name, input_value) -> str:
+    return json.dumps(
+        [name, input_value], ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+
+
+def deduplicate_anthropic_tool_uses(content: bytes) -> bytes:
+    """单次 Anthropic 非流式响应内，相同工具名和参数只保留首个调用。"""
+    try:
+        body = json.loads(content)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return content
+    blocks = body.get("content") if isinstance(body, dict) else None
+    if not isinstance(blocks, list):
+        return content
+    seen = set()
+    filtered = []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "tool_use":
+            filtered.append(block)
+            continue
+        fingerprint = _tool_use_fingerprint(block.get("name"), block.get("input"))
+        if fingerprint in seen:
+            logger.warning("屏蔽重复 Claude 工具调用：%s", block.get("name"))
+            continue
+        seen.add(fingerprint)
+        filtered.append(block)
+    if len(filtered) == len(blocks):
+        return content
+    body["content"] = filtered
+    return _json_bytes(body)
+
+
+class AnthropicToolUseStreamDeduplicator:
+    """按完整 content block 过滤重复工具调用，并保持输出 index 连续。"""
+
+    def __init__(self):
+        self.buffer = b""
+        self.seen = set()
+        self.index_map = {}
+        self.next_index = 0
+        self.tool_blocks = {}
+
+    @staticmethod
+    def _decode_frame(frame: bytes):
+        event = ""
+        data_lines = []
+        for line in frame.decode("utf-8", errors="replace").splitlines():
+            if line.startswith("event:"):
+                event = line.removeprefix("event:").strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.removeprefix("data:").strip())
+        try:
+            return event, json.loads("\n".join(data_lines))
+        except (json.JSONDecodeError, TypeError):
+            return event, None
+
+    @staticmethod
+    def _encode_frame(event: str, data: dict) -> bytes:
+        prefix = f"event: {event}\n" if event else ""
+        return (prefix + "data: " + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n\n").encode("utf-8")
+
+    def _map_and_encode(self, event: str, data: dict, target_index: int) -> bytes:
+        rewritten = dict(data)
+        rewritten["index"] = target_index
+        return self._encode_frame(event, rewritten)
+
+    def _process_frame(self, frame: bytes) -> list[bytes]:
+        event, data = self._decode_frame(frame)
+        if not isinstance(data, dict):
+            return [frame + b"\n\n"]
+        source_index = data.get("index")
+        if event == "content_block_start" and isinstance(source_index, int):
+            block = data.get("content_block") or {}
+            target_index = self.next_index
+            self.index_map[source_index] = target_index
+            if block.get("type") == "tool_use":
+                self.tool_blocks[source_index] = {
+                    "frames": [(event, data)], "name": block.get("name"),
+                    "input": block.get("input") if block.get("input") else "",
+                    "target_index": target_index,
+                }
+                return []
+            self.next_index += 1
+            return [self._map_and_encode(event, data, target_index)]
+        pending = self.tool_blocks.get(source_index)
+        if pending is not None:
+            pending["frames"].append((event, data))
+            delta = data.get("delta") or {}
+            if event == "content_block_delta" and delta.get("type") == "input_json_delta":
+                pending["input"] = str(pending["input"]) + delta.get("partial_json", "")
+            if event != "content_block_stop":
+                return []
+            self.tool_blocks.pop(source_index, None)
+            input_value = pending["input"]
+            if isinstance(input_value, str):
+                try:
+                    input_value = json.loads(input_value or "{}")
+                except json.JSONDecodeError:
+                    self.next_index += 1
+                    return [self._map_and_encode(e, d, pending["target_index"]) for e, d in pending["frames"]]
+            fingerprint = _tool_use_fingerprint(pending["name"], input_value)
+            if fingerprint in self.seen:
+                logger.warning("屏蔽重复 Claude 流式工具调用：%s", pending["name"])
+                self.index_map.pop(source_index, None)
+                return []
+            self.seen.add(fingerprint)
+            self.next_index += 1
+            return [self._map_and_encode(e, d, pending["target_index"]) for e, d in pending["frames"]]
+        if isinstance(source_index, int) and source_index in self.index_map:
+            return [self._map_and_encode(event, data, self.index_map[source_index])]
+        return [frame + b"\n\n"]
+
+    def feed(self, chunk: bytes, *, final: bool = False) -> list[bytes]:
+        self.buffer += chunk.replace(b"\r\n", b"\n")
+        output = []
+        while b"\n\n" in self.buffer:
+            frame, self.buffer = self.buffer.split(b"\n\n", 1)
+            output.extend(self._process_frame(frame))
+        if final and self.buffer:
+            output.append(self.buffer)
+            self.buffer = b""
+        if final:
+            for pending in self.tool_blocks.values():
+                output.extend(self._map_and_encode(e, d, pending["target_index"]) for e, d in pending["frames"])
+            self.tool_blocks.clear()
+        return output
+
+
 def _with_stream_usage(payload: dict, path: str) -> dict:
     """Request the terminal usage chunk for streamed Chat Completions."""
     if path != "/v1/chat/completions":
@@ -150,10 +279,48 @@ def _with_stream_usage(payload: dict, path: str) -> dict:
     return {**payload, "stream_options": stream_options}
 
 
-async def _next_stream_chunk(stream_iter):
-    """Read one upstream chunk, failing when no upstream data arrives in time."""
+async def _prefetch_stream_until_output(
+    response: httpx.Response,
+    request: Request,
+    api_type: str,
+    input_tokens: int = 0,
+    idle_timeout: float | None = None,
+):
+    """暂存流式元数据，直到检测到首个有效模型输出。"""
+    chunks = []
+    tracker = StreamAuditTracker(request, api_type, input_tokens)
+    stream_iter = getattr(response, "_stream_iter", None)
+    if stream_iter is None:
+        stream_iter = response.aiter_bytes()
+    while True:
+        chunk = await _next_stream_chunk(stream_iter, idle_timeout)
+        if chunk is None:
+            tracker.finish()
+            return chunks, stream_iter, tracker.has_output
+        if not chunk:
+            continue
+        chunks.append(chunk)
+        tracker.consume(chunk)
+        if tracker.has_output:
+            return chunks, stream_iter, True
+
+
+def _stream_idle_seconds(idle_timeout: float | None = None) -> int:
+    """空闲等待阈值：调用方未指定时退回全局默认值。"""
     try:
-        return await asyncio.wait_for(stream_iter.__anext__(), timeout=STREAM_IDLE_TIMEOUT_SECONDS)
+        return max(1, int(idle_timeout or STREAM_IDLE_TIMEOUT_SECONDS))
+    except (TypeError, ValueError):
+        return STREAM_IDLE_TIMEOUT_SECONDS
+
+
+async def _next_stream_chunk(stream_iter, idle_timeout: float | None = None):
+    """Read one upstream chunk, failing when no upstream data arrives in time.
+
+    消息转发传入该 slot 在网页上配置的超时时间，避免用固定阈值提前掐断上游；
+    其余路径沿用全局空闲阈值。
+    """
+    try:
+        return await asyncio.wait_for(stream_iter.__anext__(), timeout=_stream_idle_seconds(idle_timeout))
     except StopAsyncIteration:
         return None
     except asyncio.TimeoutError as exc:
@@ -235,6 +402,14 @@ def _extract_sse_data_text(data: dict) -> str:
             if arguments:
                 parts.append(str(arguments))
 
+    if data.get("type") == "content_block_start":
+        block = data.get("content_block") or {}
+        if block.get("type") == "tool_use":
+            if block.get("name"):
+                parts.append(str(block["name"]))
+            if block.get("input"):
+                parts.append(json.dumps(block["input"], ensure_ascii=False))
+
     if data.get("type") == "content_block_delta":
         delta = data.get("delta") or {}
         for key in ("text", "partial_json", "thinking"):
@@ -268,6 +443,13 @@ def _has_sse_model_output(data: dict) -> bool:
             if any(isinstance(item, dict) and item.get("text") for item in content):
                 return True
         if delta.get("tool_calls"):
+            for tool_call in delta["tool_calls"]:
+                function = tool_call.get("function") if isinstance(tool_call, dict) else None
+                if isinstance(function, dict) and (function.get("name") or function.get("arguments")):
+                    return True
+    if data.get("type") == "content_block_start":
+        block = data.get("content_block") or {}
+        if block.get("type") == "tool_use" and block.get("name"):
             return True
     if data.get("type") == "content_block_delta":
         delta = data.get("delta") or {}
@@ -302,6 +484,7 @@ class StreamAuditTracker:
         self.usage_input_tokens = None
         self.usage_output_tokens = None
         self.preliminary_output_tokens = None
+        self.has_output = False
         request.state.audit_upstream_stream = True
         _set_audit_token_counts(request, input_tokens, 0)
 
@@ -310,9 +493,11 @@ class StreamAuditTracker:
         if data is None:
             return
         self.output_text += _extract_sse_data_text(data)
+        if _has_sse_model_output(data):
+            self.has_output = True
         if (
             getattr(self.request.state, "audit_first_token_latency_ms", None) is None
-            and _has_sse_model_output(data)
+            and self.has_output
         ):
             self.request.state.audit_first_token_latency_ms = round(
                 (time.perf_counter() - self.request.state.audit_started_at) * 1000
@@ -350,11 +535,11 @@ class StreamAuditTracker:
     def _update_counts(self) -> int:
         local_output_tokens = count_output_tokens(self.output_text, self.api_type)
         input_tokens = self.usage_input_tokens if self.usage_input_tokens is not None else self.input_tokens
-        if self.usage_output_tokens is not None:
+        if self.usage_output_tokens is not None and self.usage_output_tokens > 0:
             output_tokens = self.usage_output_tokens
         else:
             # 流式进行中用本地估算，让进度日志能实时增长；
-            # message_start 的占位值只在本地还没统计到任何产出时兜底。
+            # 上游的零值和 message_start 占位值只在本地还没统计到任何产出时兜底。
             output_tokens = max(local_output_tokens, self.preliminary_output_tokens or 0)
         _set_audit_token_counts(self.request, input_tokens, output_tokens)
         return output_tokens
@@ -368,15 +553,20 @@ def stream_generator(
     request: Request,
     api_type: str = "openai",
     input_tokens: int = 0,
+    idle_timeout: float | None = None,
 ) -> "StreamingResponse":
     """Create a StreamingResponse that proxies SSE chunks and records usage."""
     from fastapi.responses import StreamingResponse
 
+    idle_seconds = _stream_idle_seconds(idle_timeout)
+
     async def _generate():
         chunk_count = 0
         received_upstream_data = False
+        ended_by_idle_timeout = False
         last_logged_token_count = -1
         audit_tracker = StreamAuditTracker(request, api_type, input_tokens)
+        anthropic_deduplicator = AnthropicToolUseStreamDeduplicator() if api_type == "anthropic" else None
 
         def consume(chunk: bytes) -> None:
             nonlocal last_logged_token_count
@@ -387,18 +577,19 @@ def stream_generator(
 
         async def send_chunk(chunk: bytes):
             nonlocal chunk_count, received_upstream_data
-            if chunk:
+            forwarded_chunks = anthropic_deduplicator.feed(chunk) if anthropic_deduplicator else [chunk]
+            for forwarded in forwarded_chunks:
+                if not forwarded:
+                    continue
                 received_upstream_data = True
-                consume(chunk)
+                consume(forwarded)
                 chunk_count += 1
-                return chunk
-            return None
+                yield forwarded
 
         try:
             prefetched = getattr(response, "_prefetched_chunks", None) or []
             for chunk in prefetched:
-                forwarded = await send_chunk(chunk)
-                if forwarded is not None:
+                async for forwarded in send_chunk(chunk):
                     yield forwarded
 
             stream_iter = getattr(response, "_stream_iter", None)
@@ -406,18 +597,25 @@ def stream_generator(
                 stream_iter = response.aiter_bytes()
             while True:
                 try:
-                    chunk = await _next_stream_chunk(stream_iter)
+                    chunk = await _next_stream_chunk(stream_iter, idle_seconds)
                 except StreamIdleTimeout:
                     if received_upstream_data:
-                        logger.warning("流式传输空闲超过%ds，主动结束，已完成%d个分片", STREAM_IDLE_TIMEOUT_SECONDS, chunk_count)
-                        yield _stream_end_marker(api_type)
+                        logger.warning("流式传输空闲超过%ds，主动结束，已完成%d个分片", idle_seconds, chunk_count)
+                        ended_by_idle_timeout = True
                         break
                     raise
                 if chunk is None:
                     break
-                forwarded = await send_chunk(chunk)
-                if forwarded is not None:
+                async for forwarded in send_chunk(chunk):
                     yield forwarded
+
+            if anthropic_deduplicator:
+                for forwarded in anthropic_deduplicator.feed(b"", final=True):
+                    consume(forwarded)
+                    chunk_count += 1
+                    yield forwarded
+            if ended_by_idle_timeout:
+                yield _stream_end_marker(api_type)
 
             output_tokens = audit_tracker.finish()
             actual_input_tokens = request.state.audit_input_tokens
@@ -431,7 +629,7 @@ def stream_generator(
             logger.info("流式传输客户端断开，分片数=%d", chunk_count)
             raise
         except StreamIdleTimeout:
-            logger.warning("流式传输在未收到上游数据前空闲超过%ds", STREAM_IDLE_TIMEOUT_SECONDS)
+            logger.warning("流式传输在未收到上游数据前空闲超过%ds", idle_seconds)
             raise
         except httpx.RemoteProtocolError as exc:
             logger.warning("流式传输中断，已完成%d个分片：%s", chunk_count, exc)

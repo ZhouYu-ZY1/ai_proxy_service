@@ -1,4 +1,5 @@
 from core.config import REQUEST_TIMEOUT
+from core.key_rotation import provider_key_rotation
 from core.storage import CONFIG_JSON_PATH, load_config, save_config
 
 CONFIG_DATA_PATH = str(CONFIG_JSON_PATH)
@@ -13,6 +14,7 @@ def load_config_data() -> dict:
 
 def save_config_data(data: dict):
     save_config(data)
+    provider_key_rotation.sync(data.get("providers", []))
 
 
 def sanitize_archived_provider_references(data: dict) -> dict:
@@ -188,7 +190,7 @@ def get_active_provider() -> dict | None:
     return None
 
 
-def get_active_base_url_and_key() -> tuple[str, str]:
+def get_active_base_url_and_key(request=None) -> tuple[str, str]:
     provider = get_active_provider()
     if not provider:
         return "", ""
@@ -200,7 +202,7 @@ def get_active_base_url_and_key() -> tuple[str, str]:
         api_key = entry["key"] if isinstance(entry, dict) else entry
     else:
         api_key = ""
-    return base_url, api_key
+    return base_url, provider_key_rotation.select(request, provider, api_key)
 
 
 def is_message_concurrent_enabled() -> bool:
@@ -266,6 +268,25 @@ def get_active_message_provider_configs() -> list[dict]:
     return _build_provider_configs(items, data)
 
 
+def get_active_message_timeout(api_type: str = "openai") -> int:
+    """返回该接口当前生效的 slot 超时（秒）。
+
+    取值与网页为该 slot 配置的「超时」一致；未配置 slot 时退回全局默认超时，
+    避免各处写死固定秒数。
+    """
+    configs = (
+        get_active_anthropic_provider_configs()
+        if api_type == "anthropic"
+        else get_active_openai_provider_configs()
+    )
+    if not configs:
+        return REQUEST_TIMEOUT
+    try:
+        return max(1, int(configs[0].get("timeout_seconds") or REQUEST_TIMEOUT))
+    except (TypeError, ValueError):
+        return REQUEST_TIMEOUT
+
+
 def get_active_image_provider() -> dict | None:
     data = load_config_data()
     active_id = data.get("active_image_provider")
@@ -293,6 +314,7 @@ def get_active_image_provider_configs() -> list[dict]:
         key_index = item.get("key_index", provider.get("active_key_index", 0))
         configs.append({
             "provider_id": provider["id"],
+            "provider": provider,
             "base_url": provider.get("base_url", ""),
             "api_key": _key_value(keys, key_index),
             "model": item.get("model", ""),
@@ -308,6 +330,7 @@ def get_active_image_provider_configs() -> list[dict]:
     active_index = provider.get("active_key_index", 0)
     return [{
         "provider_id": provider["id"],
+        "provider": provider,
         "base_url": provider.get("base_url", ""),
         "api_key": _key_value(keys, active_index),
         "model": "",
@@ -315,9 +338,15 @@ def get_active_image_provider_configs() -> list[dict]:
     }]
 
 
-def get_active_image_base_url_and_key() -> tuple[str, str]:
+def get_active_image_base_url_and_key(request=None) -> tuple[str, str]:
     configs = get_active_image_provider_configs()
     if not configs:
         return "", ""
     config = configs[0]
-    return config["base_url"], config["api_key"]
+    return config["base_url"], provider_key_rotation.select(request, config.get("provider"), config["api_key"])
+
+
+def get_request_base_url_and_key(request, getter) -> tuple[str, str]:
+    if getter in (get_active_base_url_and_key, get_active_image_base_url_and_key):
+        return getter(request=request)
+    return getter()

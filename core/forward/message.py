@@ -10,13 +10,15 @@ from fastapi.responses import Response
 
 from core.config import BLOCKED_KEYWORDS, REQUEST_TIMEOUT, STREAM_IDLE_TIMEOUT_SECONDS
 from core.config_manager import is_message_auto_switch_enabled, is_message_concurrent_enabled
+from core.key_rotation import provider_key_rotation
 from core.forward.http_client import (
     RETRY_ATTEMPTS,
     _build_forward_headers,
     _build_target_url,
+    deduplicate_anthropic_tool_uses,
     _json_bytes,
     _mask_key,
-    _next_stream_chunk,
+    _prefetch_stream_until_output,
     _retry_delay_seconds,
     _set_audit_token_counts,
     _with_stream_usage,
@@ -111,7 +113,7 @@ async def _message_single_normal(
 ) -> NormalResult:
     route = route or getattr(request.state, "proxy_route", None)
     base_url = config["base_url"]
-    api_key = config["api_key"]
+    api_key = provider_key_rotation.select(request, config.get("provider"), config["api_key"])
     target_url = _build_target_url(base_url, path, route)
     headers = _build_forward_headers(request, api_key, route=route)
     retry_attempts = config.get("retry_attempts", RETRY_ATTEMPTS)
@@ -180,6 +182,12 @@ async def _message_single_normal(
                 continue
 
             invalid_reason = _invalid_body_reason(response)
+            if not invalid_reason:
+                _, output_tokens, _ = resolve_response_token_counts(
+                    response.text, "anthropic",
+                )
+                if output_tokens == 0:
+                    invalid_reason = "output=0"
             if invalid_reason:
                 logger.warning(
                     "消息 slot %s 返回 %s 但%s，重试 %d/%d 响应体=%s",
@@ -235,7 +243,7 @@ async def _message_single_stream_open(
     payload = _with_stream_usage(payload, path)
     route = route or getattr(request.state, "proxy_route", None)
     base_url = config["base_url"]
-    api_key = config["api_key"]
+    api_key = provider_key_rotation.select(request, config.get("provider"), config["api_key"])
     target_url = _build_target_url(base_url, path, route)
     headers = _build_forward_headers(request, api_key, is_stream=True, route=route)
     retry_attempts = config.get("retry_attempts", RETRY_ATTEMPTS)
@@ -305,22 +313,22 @@ async def _message_single_stream_open(
                 continue
             return StreamResult(None, None, upstream_status, config.get("slot", 0), config.get("provider_id", ""), base_url, payload.get("model", ""))
 
-        first_chunks = []
-        stream_iter = response.aiter_bytes()
         try:
-            first_chunk = await _next_stream_chunk(stream_iter)
+            first_chunks, stream_iter, has_output = await _prefetch_stream_until_output(
+                response, request, "anthropic",
+            )
         except StreamIdleTimeout:
             await upstream_cm.__aexit__(None, None, None)
             if attempt < retry_attempts:
                 logger.warning(
-                    "消息流式 slot %s 在 %d 秒内未收到上游数据，重试 %d/%d",
+                    "消息流式 slot %s 在 %d 秒内未产生有效输出，重试 %d/%d",
                     config.get("slot"), STREAM_IDLE_TIMEOUT_SECONDS, attempt, retry_attempts,
                 )
                 await asyncio.sleep(_retry_delay_seconds(attempt))
                 continue
             raise HTTPException(
                 status_code=504,
-                detail=f"Upstream stream produced no data within {STREAM_IDLE_TIMEOUT_SECONDS} seconds",
+                detail=f"Upstream stream produced no output within {STREAM_IDLE_TIMEOUT_SECONDS} seconds",
             )
         except httpx.TimeoutException as exc:
             await upstream_cm.__aexit__(None, None, None)
@@ -343,17 +351,16 @@ async def _message_single_stream_open(
                 continue
             raise HTTPException(status_code=502, detail=f"Upstream request failed: {exc}") from exc
 
-        if first_chunk is None:
+        if not has_output:
             await upstream_cm.__aexit__(None, None, None)
+            logger.warning(
+                "消息流式 slot %s 响应 output=0，重试 %d/%d",
+                config.get("slot"), attempt, retry_attempts,
+            )
             if attempt < retry_attempts:
-                logger.warning(
-                    "消息流式 slot %s 上游返回空流（200 后未产生任何数据即结束），重试 %d/%d",
-                    config.get("slot"), attempt, retry_attempts,
-                )
                 await asyncio.sleep(_retry_delay_seconds(attempt))
                 continue
-            raise HTTPException(status_code=502, detail="Upstream stream closed without any data")
-        first_chunks.append(first_chunk)
+            raise HTTPException(status_code=502, detail="Upstream stream produced no output")
 
         first_text = b"".join(first_chunks).decode("utf-8", errors="ignore")
 
@@ -599,17 +606,27 @@ async def forward_message_normal(request: Request, payloads: list[dict], path: s
             response = await _strategy_concurrent_normal(request, payloads, path, configs)
         else:
             response = await _strategy_sequential_normal(request, payloads, path, configs)
+        response_content = response.content
+        if api_type == "anthropic" and response.status_code < 400:
+            response_content = deduplicate_anthropic_tool_uses(response_content)
+            response = Response(content=response_content, status_code=response.status_code, media_type=response.headers.get("content-type", "application/json"))
         await _record_normal_usage(request, response, api_type=api_type, input_tokens=input_tokens)
         return Response(
-            content=response.content, status_code=response.status_code,
+            content=response_content, status_code=response.status_code,
             media_type=response.headers.get("content-type", "application/json"),
         )
 
     result = await _message_single_normal(request, payloads[0], path, configs[0])
     request.state.audit_model = result.model or "unknown"
-    await _record_normal_usage(request, result.response, api_type=api_type, input_tokens=input_tokens)
+    response_content = result.response.content
+    if api_type == "anthropic" and result.response.status_code < 400:
+        response_content = deduplicate_anthropic_tool_uses(response_content)
+        usage_response = Response(content=response_content, status_code=result.response.status_code, media_type=result.response.headers.get("content-type", "application/json"))
+    else:
+        usage_response = result.response
+    await _record_normal_usage(request, usage_response, api_type=api_type, input_tokens=input_tokens)
     return Response(
-        content=result.response.content, status_code=result.response.status_code,
+        content=response_content, status_code=result.response.status_code,
         media_type=result.response.headers.get("content-type", "application/json"),
     )
 
@@ -630,8 +647,11 @@ async def forward_message_stream_as_normal(request: Request, payloads: list[dict
                     sr.upstream_cm, sr.response, api_type=api_type, path=path,
                     request=request, input_tokens=input_tokens,
                 )
+                response_content = json.dumps(merged, ensure_ascii=False).encode("utf-8")
+                if api_type == "anthropic":
+                    response_content = deduplicate_anthropic_tool_uses(response_content)
                 response = Response(
-                    content=json.dumps(merged, ensure_ascii=False).encode("utf-8"),
+                    content=response_content,
                     status_code=sr.status, media_type="application/json",
                 )
                 request.state.audit_model = sr.model or "unknown"

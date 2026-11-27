@@ -7,20 +7,23 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from core.config import STREAM_IDLE_TIMEOUT_SECONDS
-from core.config_manager import get_active_base_url_and_key
+from core.config_manager import get_active_base_url_and_key, get_request_base_url_and_key
 from core.forward.http_client import (
     RETRY_ATTEMPTS,
     _apply_url_proxy_auth,
     _build_forward_headers,
     _build_target_url,
+    deduplicate_anthropic_tool_uses,
     _json_bytes,
     _mask_key,
     _max_attempts_for_status,
+    _prefetch_stream_until_output,
     _retry_delay_seconds,
     _set_audit_token_counts,
     _should_retry_exception,
     _should_retry_status,
     _with_stream_usage,
+    StreamIdleTimeout,
     get_http_client,
     stream_generator,
 )
@@ -34,7 +37,7 @@ logger = logging.getLogger("ai_proxy_service")
 async def forward_normal(request: Request, payload: dict, path: str, *, api_type: str = "openai", input_tokens: int = 0, getter=get_active_base_url_and_key, route: ProxyRoute | None = None):
     request.state.audit_upstream_stream = False
     route = route or getattr(request.state, "proxy_route", None)
-    base_url, api_key = getter()
+    base_url, api_key = get_request_base_url_and_key(request, getter)
     target_url = _build_target_url(base_url, path, route)
     headers = _build_forward_headers(request, api_key, route=route)
     logger.info("转发请求至 %s，密钥 %s", base_url, _mask_key(api_key))
@@ -83,18 +86,29 @@ async def forward_normal(request: Request, payload: dict, path: str, *, api_type
             )
             await asyncio.sleep(_retry_delay_seconds(attempt))
             continue
+        if response.status_code < 400:
+            response_content = response.content
+            if api_type == "anthropic":
+                response_content = deduplicate_anthropic_tool_uses(response_content)
+            actual_input, output_tokens, total_tokens = resolve_response_token_counts(
+                response_content.decode("utf-8", errors="replace"), api_type, input_tokens,
+            )
+            if output_tokens == 0:
+                logger.warning("上游非流式响应 output=0，重试 %d/%d", attempt, RETRY_ATTEMPTS)
+                if attempt < RETRY_ATTEMPTS:
+                    await asyncio.sleep(_retry_delay_seconds(attempt))
+                    continue
+                raise HTTPException(status_code=502, detail="Upstream response produced no output")
+            _set_audit_token_counts(request, actual_input, output_tokens, total_tokens)
         break
     response = last_response
+    response_content = response.content
+    if response.status_code < 400 and api_type == "anthropic":
+        response_content = deduplicate_anthropic_tool_uses(response_content)
     if response.status_code < 400:
-        total_tokens = input_tokens
-        if "application/json" in response.headers.get("content-type", ""):
-            actual_input, output_tokens, total_tokens = resolve_response_token_counts(
-                response.text, api_type, input_tokens,
-            )
-            _set_audit_token_counts(request, actual_input, output_tokens, total_tokens)
-        await record_usage(total_tokens)
+        await record_usage(request.state.audit_total_tokens)
     return Response(
-        content=response.content,
+        content=response_content,
         status_code=response.status_code,
         media_type=response.headers.get("content-type", "application/json"),
     )
@@ -102,7 +116,7 @@ async def forward_normal(request: Request, payload: dict, path: str, *, api_type
 
 async def forward_form(request: Request, path: str, *, getter=get_active_base_url_and_key, route: ProxyRoute | None = None):
     route = route or getattr(request.state, "proxy_route", None)
-    base_url, api_key = getter()
+    base_url, api_key = get_request_base_url_and_key(request, getter)
     target_url = _build_target_url(base_url, path, route)
     content_type = request.headers.get("content-type", "")
     headers = {"Content-Type": content_type}
@@ -133,7 +147,7 @@ async def forward_stream(request: Request, payload: dict, path: str, *, api_type
     request.state.audit_upstream_stream = True
     payload = _with_stream_usage(payload, path)
     route = route or getattr(request.state, "proxy_route", None)
-    base_url, api_key = getter()
+    base_url, api_key = get_request_base_url_and_key(request, getter)
     target_url = _build_target_url(base_url, path, route)
     headers = _build_forward_headers(request, api_key, is_stream=True, route=route)
     logger.info("转发流式请求至 %s，密钥 %s", base_url, _mask_key(api_key))
@@ -192,6 +206,27 @@ async def forward_stream(request: Request, payload: dict, path: str, *, api_type
                 await asyncio.sleep(_retry_delay_seconds(attempt))
                 continue
             return last_error_response
+
+        try:
+            prefetched, stream_iter, has_output = await _prefetch_stream_until_output(
+                response, request, api_type, input_tokens,
+            )
+        except (StreamIdleTimeout, httpx.TimeoutException, httpx.RequestError) as exc:
+            await upstream_cm.__aexit__(None, None, None)
+            if attempt < RETRY_ATTEMPTS:
+                logger.warning("上游流式首个有效输出前失败，重试 %d/%d：%s", attempt, RETRY_ATTEMPTS, exc)
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise HTTPException(status_code=504, detail=f"Upstream stream failed before output: {exc}") from exc
+        if not has_output:
+            await upstream_cm.__aexit__(None, None, None)
+            logger.warning("上游流式响应 output=0，重试 %d/%d", attempt, RETRY_ATTEMPTS)
+            if attempt < RETRY_ATTEMPTS:
+                await asyncio.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise HTTPException(status_code=502, detail="Upstream stream produced no output")
+        response._prefetched_chunks = prefetched
+        response._stream_iter = stream_iter
         break
 
     return stream_generator(upstream_cm, response, upstream_status, request=request, api_type=api_type, input_tokens=input_tokens)

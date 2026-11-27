@@ -82,11 +82,7 @@ const ANTHROPIC_MODELS = [
     "claude-sonnet-4-6",
 ];
 
-const IMAGE_MODELS = [
-    "gpt-image-1",
-    "gpt-image-2",
-    "gpt-4o-image",
-];
+const imageProviderModelLists = new Map();
 
 function getComboId(prefix, type, tier) {
     const suffix = `combo-${type}-${tier}`;
@@ -1119,6 +1115,92 @@ async function runBatchModelTest() {
     }
 }
 
+function getImageProviderModelState(provider) {
+    const signature = JSON.stringify([provider.base_url, provider.active_key_index ?? 0,
+        (provider.keys || []).map(getKeyValue)]);
+    let state = imageProviderModelLists.get(provider.id);
+    if (!state || state.signature !== signature) {
+        state = { signature, models: [], status: "idle", error: "", promise: null };
+        imageProviderModelLists.set(provider.id, state);
+    }
+    return state;
+}
+
+function renderImageSlotModel(provider, cfg, slot) {
+    const state = getImageProviderModelState(provider);
+    const customSelected = !!cfg.model && !state.models.includes(cfg.model);
+    const options = state.models.map(model => `<option value="${escapeHtml(model)}" ${cfg.model === model ? "selected" : ""}>${escapeHtml(model)}</option>`).join("");
+    const status = state.status === "loading" ? "正在获取服务商模型…"
+        : state.error ? `获取失败：${state.error}`
+        : state.status === "loaded" ? `已获取 ${state.models.length} 个模型${state.models.length ? "" : "，可自定义输入"}`
+        : "从当前服务商获取模型列表";
+    return `
+        <div class="image-slot-model" data-image-model-slot="${slot}" onclick="event.stopPropagation();">
+            <span>生图${slot}模型</span>
+            <select aria-label="生图${slot}模型" onchange="onImageModelSelectChange(this, ${slot})">
+                <option value="" ${!cfg.model ? "selected" : ""}>使用客户端模型</option>
+                ${options}
+                <option value="__custom__" ${customSelected ? "selected" : ""}>自定义输入...</option>
+            </select>
+            <input type="text" class="${customSelected ? "show" : ""}" value="${customSelected ? escapeHtml(cfg.model) : ""}" placeholder="输入自定义模型名" onchange="onImageModelCustomInput(this, ${slot})">
+            <div class="image-model-tools">
+                <button type="button" class="btn btn-outline" onclick="fetchImageProviderModels(getImageSlotConfig(${slot}).provider_id, true)" ${state.status === "loading" ? "disabled" : ""}>${state.status === "loading" ? "获取中…" : "刷新模型"}</button>
+                <small role="status">${escapeHtml(status)}</small>
+            </div>
+        </div>
+    `;
+}
+
+function updateImageModelControls(providerId) {
+    const provider = configData?.providers?.find(p => p.id === providerId);
+    if (!provider) return;
+    const configs = getActiveImageConfigs();
+    document.querySelectorAll("[data-image-model-slot]").forEach(wrapper => {
+        const slot = Number(wrapper.dataset.imageModelSlot);
+        const cfg = configs[slot - 1];
+        if (cfg?.provider_id !== providerId) return;
+        // Do not replace an input while a custom model is being typed.
+        if (wrapper.querySelector("input") === document.activeElement) {
+            wrapper.addEventListener("focusout", () => {
+                setTimeout(() => updateImageModelControls(providerId), 0);
+            }, { once: true });
+            return;
+        }
+        wrapper.outerHTML = renderImageSlotModel(provider, cfg, slot);
+    });
+}
+
+async function fetchImageProviderModels(providerId, refresh = false) {
+    const provider = configData?.providers?.find(p => p.id === providerId);
+    if (!provider) return;
+    const state = getImageProviderModelState(provider);
+    if (state.status === "loading") return state.promise;
+    if (!refresh && state.status !== "idle") return;
+    state.status = "loading";
+    state.error = "";
+    updateImageModelControls(providerId);
+    state.promise = (async () => {
+        try {
+            const resp = await fetch(apiUrl("/provider-models/discover"), {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ provider: providerId }),
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data.detail || resp.statusText || "获取模型失败");
+            const models = [...(data.openai_models || []), ...(data.anthropic_models || [])];
+            state.models = [...new Set(models.filter(model => typeof model === "string" && model.trim()))].sort();
+            state.status = "loaded";
+        } catch (error) {
+            state.status = "error";
+            state.error = error.message;
+        } finally {
+            if (imageProviderModelLists.get(providerId) === state) updateImageModelControls(providerId);
+        }
+    })();
+    return state.promise;
+}
+
 function onImageModelSelectChange(selectEl, slot) {
     const wrapper = selectEl.closest(".image-slot-model");
     const input = wrapper.querySelector("input");
@@ -1319,22 +1401,9 @@ function renderProviderCards() {
         }
 
         const imageModelHtml = currentProviderTab === 'image' && isActiveImage
-            ? activeImageIds.map((providerId, index) => {
-                if (providerId !== provider.id) return "";
-                const cfg = imageConfigs[index];
-                const customSelected = cfg.model && !IMAGE_MODELS.includes(cfg.model);
-                const options = IMAGE_MODELS.map(model => `<option value="${model}" ${cfg.model === model ? "selected" : ""}>${model}</option>`).join("");
-                return `
-                    <div class="image-slot-model" onclick="event.stopPropagation();">
-                        <span>生图${index + 1}模型</span>
-                        <select onchange="onImageModelSelectChange(this, ${index + 1})">
-                            <option value="" ${!cfg.model ? "selected" : ""}>使用客户端模型</option>
-                            ${options}
-                            <option value="__custom__" ${customSelected ? "selected" : ""}>自定义输入...</option>
-                        </select>
-                        <input type="text" class="${customSelected ? "show" : ""}" value="${customSelected ? cfg.model : ""}" placeholder="输入自定义模型名" oninput="onImageModelCustomInput(this, ${index + 1})">
-                    </div>
-                `;
+            ? imageConfigs.map((cfg, index) => {
+                if (cfg.provider_id !== provider.id) return "";
+                return renderImageSlotModel(provider, cfg, index + 1);
             }).join("")
             : "";
 
@@ -1368,6 +1437,10 @@ function renderProviderCards() {
         `;
         list.appendChild(card);
     });
+    if (currentProviderTab === "image") {
+        sorted.filter(provider => activeImageIds.includes(provider.id))
+            .forEach(provider => { void fetchImageProviderModels(provider.id); });
+    }
 }
 
 function maskKey(key) {
@@ -1387,9 +1460,9 @@ async function activateImageProvider(id) {
 async function activateImageProviderSlot(id, slot) {
     const provider = configData.providers.find(p => p.id === id);
     const cfg = getImageSlotConfig(slot);
+    if (cfg.provider_id !== id) cfg.model = "";
     cfg.provider_id = id;
     cfg.key_index = provider?.active_key_index ?? 0;
-    if (!cfg.model) cfg.model = "gpt-image-1";
     configData.active_image_provider = getActiveImageConfigs()[0]?.provider_id || id;
     configData.active_image_providers = configData.active_image_providers.slice(0, 2);
     await saveConfig(configData);
@@ -1437,6 +1510,7 @@ function showAddProviderModal() {
     document.getElementById("providerSortLevel").value = "0";
     setProviderTagChecks([]);
     document.getElementById("providerProcessSystemPrompt").checked = false;
+    document.getElementById("providerKeyRotationEnabled").checked = false;
     document.getElementById("providerModal").classList.add("show");
 }
 
@@ -1457,6 +1531,7 @@ function showEditProviderModal(id) {
     document.getElementById("providerSortLevel").value = provider.sort_level ?? 0;
     setProviderTagChecks(getProviderTags(provider));
     document.getElementById("providerProcessSystemPrompt").checked = !!provider.process_system_prompt;
+    document.getElementById("providerKeyRotationEnabled").checked = provider.key_rotation_enabled === true;
     document.getElementById("providerModal").classList.add("show");
 }
 
@@ -1469,6 +1544,7 @@ async function saveProvider() {
     const sortLevel = parseInt(document.getElementById("providerSortLevel").value, 10) || 0;
     const tags = getSelectedProviderTags();
     const processSystemPrompt = document.getElementById("providerProcessSystemPrompt").checked;
+    const keyRotationEnabled = document.getElementById("providerKeyRotationEnabled").checked;
     if (!name || !id || !baseUrl) {
         showToast("请填写完整信息", "error");
         return;
@@ -1482,6 +1558,7 @@ async function saveProvider() {
             provider.sort_level = sortLevel;
             provider.tags = tags;
             provider.process_system_prompt = processSystemPrompt;
+            provider.key_rotation_enabled = keyRotationEnabled;
         }
     } else {
         if (configData.providers.find(p => p.id === id)) {
@@ -1496,6 +1573,7 @@ async function saveProvider() {
             active_key_index: 0,
             sort_level: sortLevel,
             process_system_prompt: processSystemPrompt,
+            key_rotation_enabled: keyRotationEnabled,
             ...(draftProviderModelMap ? { model_map: draftProviderModelMap } : {}),
         });
     }

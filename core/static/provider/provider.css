@@ -568,6 +568,20 @@
     grid-column: 2;
 }
 
+.image-model-tools {
+    grid-column: 2;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.image-model-tools small {
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+    min-width: 0;
+}
+
 .image-slot-model input.show {
     display: block;
 }

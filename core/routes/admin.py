@@ -143,6 +143,9 @@ async def test_proxy(request: Request):
 @router.post("/api/config")
 async def update_config(request: Request):
     data = await request.json()
+    for provider in data.get("providers", []):
+        if not isinstance(provider.get("key_rotation_enabled", False), bool):
+            raise HTTPException(status_code=400, detail="服务商轮换 API Key 开关必须是布尔值")
     raw_routes = data.get("proxies")
     if raw_routes is not None and not isinstance(raw_routes, list):
         raise HTTPException(status_code=400, detail="Proxy routes must be a list")

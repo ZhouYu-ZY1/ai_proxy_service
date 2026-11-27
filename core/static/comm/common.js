@@ -15,6 +15,11 @@ function proxyUrl(path) {
     return `${getAppBasePath()}${cleanPath}`;
 }
 
+function staticAssetUrl(path) {
+    const version = window.APP_ASSET_VERSION || "20261027-usage-chinese-units";
+    return `${proxyUrl(path)}?v=${encodeURIComponent(version)}`;
+}
+
 function showToast(msg, type = "success") {
     const toast = document.getElementById("toast");
     if (!toast) return;
@@ -53,10 +58,10 @@ function initTheme() {
 
 initTheme();
 const ADMIN_ROUTES = {
-    provider: { path: "/admin", title: "服务商配置", fragment: proxyUrl("/static/provider/provider.html"), style: proxyUrl("/static/provider/provider.css"), script: proxyUrl("/static/provider/provider.js"), init: "initProviderPage" },
-    usage: { path: "/admin/usage", title: "使用数据", fragment: proxyUrl("/static/usage/usage.html"), style: proxyUrl("/static/usage/usage.css"), script: proxyUrl("/static/usage/usage.js"), init: "initUsagePage" },
-    proxy: { path: "/admin/proxy", title: "代理配置", fragment: proxyUrl("/static/proxy/proxy.html"), style: proxyUrl("/static/proxy/proxy.css"), script: proxyUrl("/static/proxy/proxy.js"), init: "initProxyPage" },
-    chat: { path: "/admin/chat", title: "在线聊天", fragment: proxyUrl("/static/chat/chat.html"), style: proxyUrl("/static/chat/chat.css"), script: proxyUrl("/static/chat/chat.js"), init: "initChatPage" },
+    provider: { path: "/admin", title: "服务商配置", fragment: staticAssetUrl("/static/provider/provider.html"), style: staticAssetUrl("/static/provider/provider.css"), script: staticAssetUrl("/static/provider/provider.js"), init: "initProviderPage" },
+    usage: { path: "/admin/usage", title: "使用数据", fragment: staticAssetUrl("/static/usage/usage.html"), style: staticAssetUrl("/static/usage/usage.css"), script: staticAssetUrl("/static/usage/usage.js"), init: "initUsagePage" },
+    proxy: { path: "/admin/proxy", title: "代理配置", fragment: staticAssetUrl("/static/proxy/proxy.html"), style: staticAssetUrl("/static/proxy/proxy.css"), script: staticAssetUrl("/static/proxy/proxy.js"), init: "initProxyPage" },
+    chat: { path: "/admin/chat", title: "在线聊天", fragment: staticAssetUrl("/static/chat/chat.html"), style: staticAssetUrl("/static/chat/chat.css"), script: staticAssetUrl("/static/chat/chat.js"), init: "initChatPage" },
 };
 
 function appPath(path) {

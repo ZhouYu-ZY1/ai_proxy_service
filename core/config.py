@@ -16,6 +16,8 @@ PROXY_API_KEY = "zhouyu666"
 BLOCKED_KEYWORDS = [
     "公益服务器压力很大",
     "当前繁忙，稍后恢复",
+    "The request failed.",
+    "The request failed. Please try again."
 ]
 
 # ==================== 模型映射 ====================

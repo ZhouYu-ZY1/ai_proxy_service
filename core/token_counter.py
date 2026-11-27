@@ -205,7 +205,7 @@ def count_tokens_from_response(response_text: str, api_type: str) -> int:
     if text_parts:
         return count_output_tokens("\n".join(text_parts), api_type)
 
-    return count_output_tokens(response_text, api_type)
+    return 0
 
 
 def resolve_response_token_counts(
@@ -218,6 +218,7 @@ def resolve_response_token_counts(
         data = {}
     usage_input, usage_output, usage_total = extract_usage_token_counts(data)
     input_tokens = usage_input if usage_input is not None else max(int(fallback_input_tokens or 0), 0)
-    output_tokens = usage_output if usage_output is not None else count_tokens_from_response(response_text, api_type)
-    total_tokens = usage_total if usage_total is not None else input_tokens + output_tokens
+    local_output_tokens = count_tokens_from_response(response_text, api_type)
+    output_tokens = usage_output if usage_output is not None and usage_output > 0 else local_output_tokens
+    total_tokens = usage_total if usage_total is not None and output_tokens == usage_output else input_tokens + output_tokens
     return input_tokens, output_tokens, total_tokens
