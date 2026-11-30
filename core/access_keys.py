@@ -8,8 +8,10 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
+from cryptography.fernet import InvalidToken
 
 from core import storage
+from core.access_key_secrets import decrypt_access_key, encrypt_access_key
 from core.config import REQUEST_TIMEOUT
 from core.config_manager import _build_provider_configs, get_provider_by_id, get_provider_model_map, load_config_data
 
@@ -65,6 +67,7 @@ def public_access_key(item: dict, data: dict | None = None) -> dict:
     result = {field: item[field] for field in (
         "id", "name", "enabled", "masked_key", "openai", "anthropic", "created_at", "updated_at",
     )}
+    result["can_copy"] = bool(item.get("encrypted_key"))
     if data is None:
         data = load_config_data()
     result["invalid_providers"] = list(dict.fromkeys(
@@ -72,6 +75,21 @@ def public_access_key(item: dict, data: dict | None = None) -> dict:
         if not get_provider_by_id(slot["provider_id"], data)
     ))
     return result
+
+
+def read_access_key_secret(key_id: str) -> str:
+    item = storage.find_access_key(key_id=key_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Key 配置不存在")
+    if not item.get("encrypted_key"):
+        raise HTTPException(status_code=409, detail="此 Key 使用旧版单向存储，尚未补录原值，无法复制")
+    try:
+        value = decrypt_access_key(item["encrypted_key"])
+        if not hmac.compare_digest(hash_key(value), item["key_hash"]):
+            raise InvalidToken
+        return value
+    except (InvalidToken, OSError, ValueError):
+        raise HTTPException(status_code=503, detail="无法读取 Key，请检查或恢复 data/access_keys.key 加密文件") from None
 
 
 def write_access_key(payload, general_key: str, key_id: str | None = None) -> dict:
@@ -98,10 +116,16 @@ def write_access_key(payload, general_key: str, key_id: str | None = None) -> di
     if old is None and not raw_key:
         raw_key = f"sk-agent-{secrets.token_urlsafe(32)}"
     if raw_key:
+        if old is not None and not hmac.compare_digest(hash_key(raw_key), old["key_hash"]):
+            raise HTTPException(status_code=409, detail="Key 创建后不可修改；名称、服务商和模型等配置仍可编辑")
         if general_key and hmac.compare_digest(raw_key.encode(), general_key.encode()):
             raise HTTPException(status_code=409, detail="专用 Key 不能与通用 Key 重复")
         item["key_hash"] = hash_key(raw_key)
         item["masked_key"] = f"****{raw_key[-4:]}" if len(raw_key) >= 8 else "********"
+        try:
+            item["encrypted_key"] = encrypt_access_key(raw_key)
+        except (OSError, ValueError):
+            raise HTTPException(status_code=503, detail="无法保存 Key，请检查或恢复 data/access_keys.key 加密文件") from None
     now = datetime.now(timezone.utc).isoformat()
     item.update(id=key_id or uuid.uuid4().hex, name=name.strip(), enabled=enabled,
                 created_at=(old or {}).get("created_at", now), updated_at=now)
@@ -111,7 +135,7 @@ def write_access_key(payload, general_key: str, key_id: str | None = None) -> di
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail="此 Key 已存在") from exc
     result = public_access_key(item, data)
-    if raw_key:
+    if raw_key and old is None:
         result["key"] = raw_key
     return result
 

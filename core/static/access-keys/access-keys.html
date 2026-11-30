@@ -20,6 +20,18 @@
     <div id="accessKeyList" class="access-key-list" aria-live="polite"></div>
 </div>
 
+<div class="modal-overlay" id="accessKeyRecoveryDialog" data-static>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="accessKeyRecoveryTitle">
+        <form onsubmit="event.preventDefault(); saveRecoveredAccessKey()">
+            <h2 id="accessKeyRecoveryTitle">补录原 Key</h2>
+            <p class="modal-intro">旧版仅保存认证哈希，无法恢复原文。请填写创建时的原 Key，验证一致后即可保存并反复复制；此操作不会更换 Key。</p>
+            <div class="form-group"><label for="accessKeyRecoveryValue">原 Key</label><input id="accessKeyRecoveryValue" type="password" maxlength="512" autocomplete="off" placeholder="必须与当前 Key 的原值完全一致" required></div>
+            <p id="accessKeyRecoveryError" class="access-key-error" role="alert" hidden></p>
+            <div class="modal-actions"><button class="btn btn-outline" type="button" onclick="closeAccessKeyRecovery()">取消</button><button id="accessKeyRecoverySave" class="btn btn-primary" type="submit">验证并补录</button></div>
+        </form>
+    </div>
+</div>
+
 <div class="modal-overlay" id="accessKeyEditor">
     <div class="modal access-key-modal" role="dialog" aria-modal="true" aria-labelledby="accessKeyEditorTitle">
         <form onsubmit="event.preventDefault(); saveAccessKey()">
@@ -31,7 +43,7 @@
             </div>
             <div class="form-group"><label for="accessKeyValue">代理 Key</label>
                 <input id="accessKeyValue" type="password" maxlength="512" autocomplete="new-password" placeholder="留空自动生成安全随机 Key">
-                <small class="access-key-muted" id="accessKeyValueHint">保存后仅显示一次完整 Key，请及时复制。</small>
+                <small class="access-key-muted" id="accessKeyValueHint">Key 创建后不可修改，保存后可随时在列表中复制。</small>
             </div>
             <section class="access-key-protocol"><div class="access-key-protocol-heading"><h3>OpenAI</h3><button class="btn btn-outline" type="button" onclick="addAccessKeySlot('openai')">+ 添加槽位</button></div><div id="accessKeySlotsOpenai"></div></section>
             <section class="access-key-protocol"><div class="access-key-protocol-heading"><h3>Claude / Anthropic</h3><button class="btn btn-outline" type="button" onclick="addAccessKeySlot('anthropic')">+ 添加槽位</button></div><div id="accessKeySlotsAnthropic"></div></section>
@@ -43,8 +55,8 @@
 
 <div class="modal-overlay" id="accessKeySecretDialog">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="accessKeySecretTitle">
-        <h2 id="accessKeySecretTitle">请保存专用 Key</h2>
-        <p class="access-key-muted">这是完整 Key 的唯一一次展示。关闭后仅能查看脱敏值，无法找回原值。</p>
+        <h2 id="accessKeySecretTitle">专用 Key</h2>
+        <p class="access-key-muted">Key 创建后不可修改。关闭后仍可在 Key 配置列表中随时复制，请妥善保管。</p>
         <pre id="accessKeySecret" class="access-key-secret"></pre>
         <div class="modal-actions"><button class="btn btn-outline" type="button" onclick="copyAccessKeySecret()">复制 Key</button><button class="btn btn-primary" type="button" onclick="closeAccessKeySecret()">已保存，关闭</button></div>
     </div>

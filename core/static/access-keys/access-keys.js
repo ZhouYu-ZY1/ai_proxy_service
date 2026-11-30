@@ -2,6 +2,7 @@ let accessKeyItems = [];
 let accessKeyProviders = [];
 let accessKeyDraft = null;
 let accessKeyEditingId = null;
+let accessKeyRecoveryId = null;
 
 function accessKeyEscape(value) {
     return String(value ?? "").replace(/[&<>"']/g, ch => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[ch]));
@@ -42,7 +43,7 @@ function renderAccessKeys() {
     document.getElementById("accessKeyList").innerHTML = visible.length ? visible.map(item => {const index = accessKeyItems.indexOf(item); return `
         <article class="access-key-card ${item.enabled ? '' : 'is-disabled'}">
             <div class="access-key-card-heading"><div><h3>${accessKeyEscape(item.name)} <span class="access-key-badge ${item.enabled ? "is-enabled" : ""}">${item.enabled ? "已启用" : "已禁用"}</span></h3><code>${accessKeyEscape(item.masked_key)}</code></div>
-                <div class="access-key-actions"><button class="btn btn-outline" type="button" onclick="editAccessKey(${index})">编辑</button><button class="btn btn-ghost" type="button" onclick="toggleAccessKey(${index})">${item.enabled ? "禁用" : "启用"}</button><button class="btn btn-ghost access-key-error" type="button" onclick="removeAccessKey(${index})">删除</button></div></div>
+                <div class="access-key-actions">${item.can_copy === false ? `<button class="btn btn-outline" type="button" onclick="recoverAccessKey(${index})">补录原 Key</button>` : `<button class="btn btn-outline" type="button" onclick="copyAccessKey(${index}, this)">复制 Key</button>`}<button class="btn btn-outline" type="button" onclick="editAccessKey(${index})">编辑</button><button class="btn btn-ghost" type="button" onclick="toggleAccessKey(${index})">${item.enabled ? "禁用" : "启用"}</button><button class="btn btn-ghost access-key-error" type="button" onclick="removeAccessKey(${index})">删除</button></div></div>
             <div class="access-key-protocols"><div><h4>OpenAI</h4>${accessKeyProtocolSummary(item.openai)}</div><div><h4>Claude / Anthropic</h4>${accessKeyProtocolSummary(item.anthropic)}</div></div>
             ${item.invalid_providers.length ? '<p class="access-key-error">部分服务商已删除或归档，请重新选择；该 Key 不会回退到通用配置。</p>' : ""}
         </article>`;}).join("") : accessKeyItems.length
@@ -69,9 +70,10 @@ function editAccessKey(index) {
     document.getElementById("accessKeyName").value = accessKeyDraft.name;
     document.getElementById("accessKeyEnabled").checked = accessKeyDraft.enabled;
     const keyInput = document.getElementById("accessKeyValue");
-    keyInput.value = "";
-    keyInput.placeholder = item ? "留空保留原 Key；填写新值将立即替换原 Key" : "留空自动生成安全随机 Key";
-    document.getElementById("accessKeyValueHint").textContent = item ? "修改名称、服务商或启用状态时无需重新填写 Key。" : "保存后仅显示一次完整 Key，请及时复制。";
+    keyInput.value = item?.masked_key || "";
+    keyInput.readOnly = Boolean(item);
+    keyInput.placeholder = item ? "Key 创建后不可修改" : "留空自动生成安全随机 Key";
+    document.getElementById("accessKeyValueHint").textContent = item ? "Key 创建后不可修改；名称、服务商、模型和启用状态仍可编辑。可在列表中随时复制 Key。" : "Key 创建后不可修改，保存后可随时在列表中复制。";
     document.getElementById("accessKeyFormError").hidden = true;
     renderAccessKeySlots("openai");
     renderAccessKeySlots("anthropic");
@@ -131,9 +133,9 @@ async function saveAccessKey() {
         const payload = {
             name: document.getElementById("accessKeyName").value.trim(),
             enabled: document.getElementById("accessKeyEnabled").checked,
-            key: document.getElementById("accessKeyValue").value.trim(),
             openai: accessKeyDraft.openai, anthropic: accessKeyDraft.anthropic,
         };
+        if (!accessKeyEditingId) payload.key = document.getElementById("accessKeyValue").value.trim();
         const result = await accessKeyRequest(`/access-keys${accessKeyEditingId ? `/${encodeURIComponent(accessKeyEditingId)}` : ""}`, {
             method: accessKeyEditingId ? "PUT" : "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload),
         });
@@ -142,10 +144,7 @@ async function saveAccessKey() {
         const index = accessKeyItems.findIndex(entry => entry.id === item.id);
         if (index < 0) accessKeyItems.push(item); else accessKeyItems[index] = item;
         renderAccessKeys();
-        if (key) {
-            document.getElementById("accessKeySecret").textContent = key;
-            document.getElementById("accessKeySecretDialog").classList.add("show");
-        }
+        if (key) showAccessKeySecret(key);
         showToast("Key 配置已保存");
     } catch (exc) {
         error.textContent = exc.message;
@@ -177,12 +176,98 @@ async function removeAccessKey(index) {
     } catch (exc) { showToast(exc.message, "error"); }
 }
 
+function recoverAccessKey(index) {
+    const item = accessKeyItems[index];
+    if (!item || item.can_copy !== false) return;
+    accessKeyRecoveryId = item.id;
+    document.getElementById("accessKeyRecoveryValue").value = "";
+    document.getElementById("accessKeyRecoveryError").hidden = true;
+    document.getElementById("accessKeyRecoveryDialog").classList.add("show");
+    document.getElementById("accessKeyRecoveryValue").focus();
+}
+
+function closeAccessKeyRecovery() {
+    document.getElementById("accessKeyRecoveryValue").value = "";
+    document.getElementById("accessKeyRecoveryDialog").classList.remove("show");
+    accessKeyRecoveryId = null;
+}
+
+async function saveRecoveredAccessKey() {
+    const button = document.getElementById("accessKeyRecoverySave");
+    if (button.disabled || !accessKeyRecoveryId) return;
+    button.disabled = true;
+    const error = document.getElementById("accessKeyRecoveryError");
+    error.hidden = true;
+    try {
+        const key = document.getElementById("accessKeyRecoveryValue").value.trim();
+        if (!key) throw new Error("请填写创建时的原 Key");
+        const item = await accessKeyRequest(`/access-keys/${encodeURIComponent(accessKeyRecoveryId)}`, {
+            method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({key}),
+        });
+        const index = accessKeyItems.findIndex(entry => entry.id === item.id);
+        if (index >= 0) accessKeyItems[index] = item;
+        closeAccessKeyRecovery();
+        renderAccessKeys();
+        showToast("原 Key 已补录，可随时复制");
+    } catch (exc) {
+        error.textContent = exc.message;
+        error.hidden = false;
+    } finally { button.disabled = false; }
+}
+
+function showAccessKeySecret(value) {
+    document.getElementById("accessKeySecret").textContent = value;
+    document.getElementById("accessKeySecretDialog").classList.add("show");
+}
+
+async function writeAccessKeyClipboard(value) {
+    try {
+        if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(value);
+            return true;
+        }
+    } catch (exc) { /* Fall back for HTTP deployments or denied clipboard access. */ }
+    const activeElement = document.activeElement;
+    const input = document.createElement("textarea");
+    input.value = value;
+    input.setAttribute("readonly", "");
+    input.style.position = "fixed";
+    input.style.left = "-9999px";
+    try {
+        document.body.appendChild(input);
+        input.focus();
+        input.select();
+        return document.execCommand("copy") === true;
+    } catch (exc) { return false; }
+    finally {
+        input.value = "";
+        input.remove();
+        activeElement?.focus();
+    }
+}
+
+async function copyAccessKey(index, button) {
+    const item = accessKeyItems[index];
+    if (!item || button?.disabled) return;
+    if (button) button.disabled = true;
+    try {
+        const {key} = await accessKeyRequest(`/access-keys/${encodeURIComponent(item.id)}/secret`, {cache: "no-store"});
+        if (typeof key !== "string" || !key) throw new Error("无法读取 Key，请稍后重试");
+        if (await writeAccessKeyClipboard(key)) {
+            showToast("Key 已复制");
+        } else {
+            showAccessKeySecret(key);
+            showToast("浏览器未开放剪贴板，请在弹窗中选中 Key 手动复制", "error");
+        }
+    } catch (exc) { showToast(exc.message, "error"); }
+    finally { if (button) button.disabled = false; }
+}
+
 async function copyAccessKeySecret() {
     const value = document.getElementById("accessKeySecret").textContent;
-    try {
-        await navigator.clipboard.writeText(value);
-        showToast("Key 已复制");
-    } catch (exc) { showToast("浏览器未开放剪贴板，请选中 Key 手动复制", "error"); }
+    if (!value) return;
+    if (await writeAccessKeyClipboard(value)) showToast("Key 已复制");
+    else showToast("浏览器未开放剪贴板，请选中 Key 手动复制", "error");
 }
 
 function closeAccessKeySecret() {

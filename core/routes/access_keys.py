@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from core import storage
-from core.access_keys import public_access_key, write_access_key
+from core.access_keys import public_access_key, read_access_key_secret, write_access_key
 from core.config_manager import load_config_data
 from core.forward import auth
 
@@ -19,6 +19,11 @@ async def list_access_keys():
 async def create_access_key(request: Request):
     result = write_access_key(await request.json(), auth.PROXY_API_KEY)
     return JSONResponse(result, status_code=201, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/access-keys/{key_id}/secret")
+async def get_access_key_secret(key_id: str):
+    return JSONResponse({"key": read_access_key_secret(key_id)}, headers={"Cache-Control": "no-store"})
 
 
 @router.put("/api/access-keys/{key_id}")

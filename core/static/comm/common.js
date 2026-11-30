@@ -90,7 +90,7 @@ function proxyUrl(path) {
 }
 
 function staticAssetUrl(path) {
-    const version = window.APP_ASSET_VERSION || "20261130-console-refinement";
+    const version = window.APP_ASSET_VERSION || "20261130-access-key-copy";
     return `${proxyUrl(path)}?v=${encodeURIComponent(version)}`;
 }
 

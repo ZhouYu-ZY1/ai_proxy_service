@@ -2,7 +2,9 @@ import asyncio
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -231,9 +233,142 @@ class AccessKeyTests(unittest.IsolatedAsyncioTestCase):
             'name': 'renamed', 'key': 'replacement-key', 'enabled': True,
             'openai': created['openai'], 'anthropic': [],
         })
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(storage.find_access_key(key_id=created['id'])['name'], 'Codex')
+        self.assertEqual((await self.send('client-codex')).status_code, 200)
+        self.assertEqual((await self.send('replacement-key')).status_code, 401)
+
+    async def test_saved_keys_can_be_copied_repeatedly_and_survive_metadata_updates(self):
+        for name, raw in [('manual', 'client-manual'), ('generated', '')]:
+            created = await self.create_key(name, raw)
+            secret = created['key']
+            for _ in range(2):
+                response = await self.client.get(f"/api/access-keys/{created['id']}/secret")
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json(), {'key': secret})
+                self.assertEqual(response.headers.get('cache-control'), 'no-store')
+            response = await self.client.put(f"/api/access-keys/{created['id']}", json={
+                'name': f'{name}-renamed', 'enabled': False, 'anthropic': [],
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertNotIn('key', response.json())
+            storage.initialize_storage()
+            response = await self.client.get(f"/api/access-keys/{created['id']}/secret")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()['key'], secret)
+            listed = await self.client.get('/api/access-keys')
+            self.assertNotIn(secret, listed.text)
+            self.assertNotIn('encrypted_key', listed.text)
+            with closing(sqlite3.connect(storage.DATABASE_PATH)) as conn:
+                self.assertNotIn(secret, '\n'.join(conn.iterdump()))
+
+    async def test_secret_endpoint_is_admin_only_and_deleted_keys_cannot_be_copied(self):
+        item = await self.create_key()
+        path = f"/api/access-keys/{item['id']}/secret"
+        for key, expected in [('', 401), ('wrong', 401), ('client-codex', 403)]:
+            response = await self.client.get(path, headers={'Authorization': f'Bearer {key}'})
+            self.assertEqual(response.status_code, expected, response.text)
+            self.assertNotIn('client-codex', response.text)
+        response = await self.client.get('/api/access-keys/missing/secret')
+        self.assertEqual(response.status_code, 404, response.text)
+        await self.client.delete(f"/api/access-keys/{item['id']}")
+        self.assertEqual((await self.client.get(path)).status_code, 404)
+
+    async def test_changing_admin_key_does_not_lose_saved_client_secrets(self):
+        item = await self.create_key()
+        with patch('core.forward.auth.PROXY_API_KEY', 'new-admin-key'):
+            response = await self.client.get(f"/api/access-keys/{item['id']}/secret", headers={
+                'Authorization': 'Bearer new-admin-key',
+            })
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual((await self.send('client-codex')).status_code, 401)
-        self.assertEqual((await self.send('replacement-key')).status_code, 200)
+        self.assertEqual(response.json()['key'], 'client-codex')
+
+    async def test_legacy_key_upgrade_preserves_credentials_and_accepts_only_original_value(self):
+        item = await self.create_key()
+        before = storage.find_access_key(key_id=item['id'])
+        with closing(sqlite3.connect(storage.DATABASE_PATH)) as conn:
+            conn.execute('ALTER TABLE access_keys DROP COLUMN encrypted_key')
+            conn.execute("UPDATE schema_metadata SET value = '4' WHERE key = 'schema_version'")
+            conn.commit()
+        storage.initialize_storage()
+        current = storage.find_access_key(key_id=item['id'])
+        self.assertEqual(current['key_hash'], before['key_hash'])
+        self.assertEqual(current['openai'], before['openai'])
+        self.assertEqual((await self.send('client-codex')).status_code, 200)
+        path = f"/api/access-keys/{item['id']}/secret"
+        response = await self.client.get(path)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertNotIn('client-codex', response.text)
+        listed = await self.client.get('/api/access-keys')
+        self.assertFalse(listed.json()['items'][0]['can_copy'])
+        response = await self.client.put(f"/api/access-keys/{item['id']}", json={'key': 'changed-value'})
+        self.assertEqual(response.status_code, 409, response.text)
+        response = await self.client.put(f"/api/access-keys/{item['id']}", json={'key': 'client-codex'})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn('key', response.json())
+        response = await self.client.get(path)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['key'], 'client-codex')
+        listed = await self.client.get('/api/access-keys')
+        self.assertTrue(listed.json()['items'][0]['can_copy'])
+
+    async def test_concurrent_legacy_schema_migration_serializes_column_checks(self):
+        saved = storage.load_config()
+        with closing(sqlite3.connect(storage.DATABASE_PATH)) as conn:
+            conn.execute('ALTER TABLE access_keys DROP COLUMN encrypted_key')
+            conn.commit()
+        barrier = threading.Barrier(2)
+
+        class ConcurrentConnection(sqlite3.Connection):
+            def execute(connection, sql, parameters=()):
+                cursor = super().execute(sql, parameters)
+                if sql == 'PRAGMA table_info(access_keys)' and not connection.in_transaction:
+                    rows = cursor.fetchall()
+                    barrier.wait(timeout=5)
+                    return rows
+                return cursor
+
+        def migrate():
+            with closing(sqlite3.connect(storage.DATABASE_PATH, timeout=10, isolation_level=None,
+                                        factory=ConcurrentConnection)) as conn:
+                conn.row_factory = sqlite3.Row
+                storage._create_schema(conn)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            list(workers.map(lambda _: migrate(), range(2)))
+        self.assertEqual(storage.load_config(), saved)
+
+    async def test_missing_encryption_file_does_not_replace_it_or_break_authentication(self):
+        item = await self.create_key()
+        key_file = storage.DATA_DIR / 'access_keys.key'
+        self.assertTrue(key_file.is_file())
+        key_file.unlink()
+        response = await self.client.get(f"/api/access-keys/{item['id']}/secret")
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertNotIn('client-codex', response.text)
+        self.assertFalse(key_file.exists())
+        self.assertEqual((await self.send('client-codex')).status_code, 200)
+        response = await self.client.post('/api/access-keys', json={'name': 'new'})
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertFalse(key_file.exists())
+        self.assertEqual(len(storage.load_access_keys()), 1)
+
+    async def test_corrupt_or_swapped_ciphertext_does_not_reveal_another_secret(self):
+        first = await self.create_key()
+        second = await self.create_key('other', 'client-other')
+        with closing(sqlite3.connect(storage.DATABASE_PATH)) as conn:
+            encrypted = conn.execute('SELECT encrypted_key FROM access_keys WHERE id=?', (second['id'],)).fetchone()[0]
+            conn.execute('UPDATE access_keys SET encrypted_key=? WHERE id=?', (encrypted, first['id']))
+            conn.commit()
+        response = await self.client.get(f"/api/access-keys/{first['id']}/secret")
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertNotIn('client-other', response.text)
+        with closing(sqlite3.connect(storage.DATABASE_PATH)) as conn:
+            conn.execute('UPDATE access_keys SET encrypted_key=? WHERE id=?', ('invalid-ciphertext', first['id']))
+            conn.commit()
+        response = await self.client.get(f"/api/access-keys/{first['id']}/secret")
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertEqual((await self.send('client-codex')).status_code, 200)
 
     async def test_usage_key_filter_scopes_totals_trends_models_and_pages(self):
         first = await self.create_key()
@@ -341,7 +476,7 @@ class AccessKeyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(storage.load_config(), saved)
         self.assertEqual(storage.load_access_keys(), [])
         with closing(sqlite3.connect(storage.DATABASE_PATH)) as conn:
-            self.assertEqual(conn.execute("SELECT value FROM schema_metadata WHERE key = 'schema_version'").fetchone()[0], '4')
+            self.assertEqual(conn.execute("SELECT value FROM schema_metadata WHERE key = 'schema_version'").fetchone()[0], '5')
         statements = []
         original_connect = sqlite3.connect
         def connect(*args, **kwargs):
@@ -351,6 +486,7 @@ class AccessKeyTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(storage.sqlite3, 'connect', new=connect):
             storage.initialize_storage()
         self.assertFalse(any('INSERT OR REPLACE INTO schema_metadata' in sql for sql in statements))
+        self.assertNotIn('BEGIN IMMEDIATE', statements)
 
     async def test_key_statistics_respect_timezone_and_keep_pagination_scoped(self):
         item = await self.create_key()

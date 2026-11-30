@@ -20,7 +20,7 @@ DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 DATABASE_PATH = DATA_DIR / "ai_proxy.db"
 CONFIG_JSON_PATH = DATA_DIR / "config_data.json"
 USAGE_JSON_PATH = DATA_DIR / "usage_stats.json"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _LOCK = threading.RLock()
 
@@ -73,6 +73,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             enabled INTEGER NOT NULL DEFAULT 1,
             key_hash TEXT NOT NULL UNIQUE,
             masked_key TEXT NOT NULL,
+            encrypted_key TEXT NOT NULL DEFAULT '',
             openai_json TEXT NOT NULL DEFAULT '[]',
             anthropic_json TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL,
@@ -145,6 +146,17 @@ def _create_schema(connection: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_request_audit_model_created_at ON request_audit(model, created_at);
         """
     )
+    key_columns = {row["name"] for row in connection.execute("PRAGMA table_info(access_keys)")}
+    if "encrypted_key" not in key_columns:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            key_columns = {row["name"] for row in connection.execute("PRAGMA table_info(access_keys)")}
+            if "encrypted_key" not in key_columns:
+                connection.execute("ALTER TABLE access_keys ADD COLUMN encrypted_key TEXT NOT NULL DEFAULT ''")
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
     audit_columns = {row["name"] for row in connection.execute("PRAGMA table_info(request_audit)")}
     if "first_token_latency_ms" not in audit_columns:
         connection.execute("ALTER TABLE request_audit ADD COLUMN first_token_latency_ms INTEGER")
@@ -270,19 +282,19 @@ def find_access_key(*, key_id: str | None = None, key_hash: str | None = None) -
 def save_access_key(item: dict, *, create: bool = False) -> bool:
     initialize_storage()
     values = (
-        item["name"], int(item["enabled"]), item["key_hash"], item["masked_key"],
+        item["name"], int(item["enabled"]), item["key_hash"], item["masked_key"], item.get("encrypted_key", ""),
         _json_dump(item["openai"]), _json_dump(item["anthropic"]), item["updated_at"],
     )
     with _LOCK, _connection() as connection:
         if create:
             connection.execute(
-                """INSERT INTO access_keys(name, enabled, key_hash, masked_key, openai_json,
-                   anthropic_json, updated_at, id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO access_keys(name, enabled, key_hash, masked_key, encrypted_key, openai_json,
+                   anthropic_json, updated_at, id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (*values, item["id"], item["created_at"]),
             )
             return True
         cursor = connection.execute(
-            """UPDATE access_keys SET name=?, enabled=?, key_hash=?, masked_key=?, openai_json=?,
+            """UPDATE access_keys SET name=?, enabled=?, key_hash=?, masked_key=?, encrypted_key=?, openai_json=?,
                anthropic_json=?, updated_at=? WHERE id=?""", (*values, item["id"]),
         )
         return cursor.rowcount == 1
