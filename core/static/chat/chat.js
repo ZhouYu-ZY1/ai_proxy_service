@@ -1,10 +1,47 @@
 function initChatPage() {
+    const credential = localStorage.getItem('proxy_api_key') || '';
+    if (chatWorkspace && chatWorkspaceCredential === credential) {
+        document.getElementById('routeView').replaceChildren(chatWorkspace);
+        return;
+    }
+    if (chatWorkspace) resetChatSession();
+    chatWorkspace = document.querySelector('.chat-workspace');
+    chatWorkspaceCredential = credential;
+    const key = document.getElementById('apiKey');
+    if (key && !key.value) key.value = localStorage.getItem('proxy_api_key') || '';
+    const settings = document.getElementById('chatSettings');
+    if (settings && !settings.dataset.initialized) {
+        settings.open = !window.matchMedia('(max-width: 760px)').matches;
+        settings.dataset.initialized = 'true';
+    }
     onModelChange();
+}
+
+function setChatPrompt(text) {
+    const input = document.getElementById('userInput');
+    input.value = text;
+    autoResize(input);
+    input.focus();
 }
 
 let chatHistory = [];
 let isGenerating = false;
 let uploadedImages = [];
+let chatWorkspace = null;
+let chatWorkspaceCredential = null;
+let chatSessionId = 0;
+let chatRequestController = null;
+
+function resetChatSession() {
+    chatSessionId++;
+    chatRequestController?.abort();
+    chatRequestController = null;
+    chatHistory = [];
+    isGenerating = false;
+    clearUploadedImages();
+    chatWorkspace = null;
+    chatWorkspaceCredential = null;
+}
 
 const CHAT_IMAGE_MODELS = new Set(['gpt-image-2', 'dall-e-3', 'dall-e-2']);
 
@@ -15,6 +52,8 @@ function isImageModel(model) {
 function onModelChange() {
     const model = document.getElementById('modelSelect')?.value;
     if (!model) return;
+    const modelLabel = document.getElementById('chatModelLabel');
+    if (modelLabel) modelLabel.textContent = model;
 
     const imgMode = isImageModel(model);
     document.getElementById('sectionStream').style.display = imgMode ? 'none' : '';
@@ -44,13 +83,15 @@ function scrollToBottom() {
 }
 
 function clearChat() {
+    if (isGenerating) {showToast('请等待当前请求完成后再清空对话。', 'error'); return;}
     chatHistory = [];
     const messages = document.getElementById('messages');
     if (!messages) return;
     messages.innerHTML = `<div class="empty-state" id="emptyState">
-        <div class="empty-icon">💬</div>
-        <div class="empty-title">开始一段对话</div>
-        <div class="empty-sub">在左侧选择模型和参数，然后在下方输入消息发送</div>
+        <div class="empty-icon">${uiIcon('chat')}</div>
+        <div class="empty-title">从一次请求开始</div>
+        <div class="empty-sub">选择模型，输入消息，查看真实的响应效果。<br>也可以从下面的示例开始。</div>
+        <div class="chat-suggestions"><button type="button" onclick="setChatPrompt('请简要介绍你的能力。')">介绍一下你的能力${uiIcon('arrow')}</button><button type="button" onclick="setChatPrompt('用三点说明流式响应的优点。')">试试一个简短问题${uiIcon('arrow')}</button></div>
     </div>`;
 }
 
@@ -66,7 +107,7 @@ function appendUserMsg(text, imageUrls) {
             '</div>';
     }
     el.innerHTML = `<div class="msg-avatar">你</div>
-        <div class="msg-content">${imagesHtml}${escapeHtml(text).replace(/\n/g, '<br>')}</div>`;
+        <div class="msg-content">${imagesHtml}${chatEscapeHtml(text).replace(/\n/g, '<br>')}</div>`;
     document.getElementById('messages').appendChild(el);
     scrollToBottom();
 }
@@ -83,15 +124,15 @@ function createAssistantMsg() {
     return el.querySelector('.msg-content');
 }
 
-function escapeHtml(s) {
+function chatEscapeHtml(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 function renderMarkdown(text) {
     text = text.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-        return `<pre><code>${escapeHtml(code.trim())}</code></pre>`;
+        return `<pre><code>${chatEscapeHtml(code.trim())}</code></pre>`;
     });
-    text = text.replace(/`([^`]+)`/g, (_, c) => `<code>${escapeHtml(c)}</code>`);
+    text = text.replace(/`([^`]+)`/g, (_, c) => `<code>${chatEscapeHtml(c)}</code>`);
     text = text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
     text = text.replace(/\*(.+?)\*/g, '<em>$1</em>');
     return text.split(/\n\n+/).map(p => {
@@ -114,7 +155,11 @@ async function sendMessage() {
     input.value = '';
     input.style.height = 'auto';
     isGenerating = true;
-    document.getElementById('sendBtn').disabled = true;
+    const sendButton = document.getElementById('sendBtn');
+    sendButton.disabled = true;
+    const sessionId = chatSessionId;
+    const controller = new AbortController();
+    chatRequestController = controller;
 
     const imageUrls = uploadedImages.map(i => i.url);
     const imageFiles = uploadedImages.map(i => i.file);
@@ -131,26 +176,30 @@ async function sendMessage() {
     try {
         if (isImageModel(model)) {
             if (imageUrls.length > 0) {
-                await callImageEdit(model, apiKey, text, contentEl, imageFiles);
+                await callImageEdit(model, apiKey, text, contentEl, imageFiles, controller.signal);
             } else {
-                await callImageGen(model, apiKey, text, contentEl);
+                await callImageGen(model, apiKey, text, contentEl, controller.signal);
             }
         } else if (model.startsWith('openai-')) {
-            await callOpenAI(model, apiKey, stream, systemPrompt, contentEl);
+            await callOpenAI(model, apiKey, stream, systemPrompt, contentEl, controller.signal);
         } else {
-            await callAnthropic(model, apiKey, stream, systemPrompt, contentEl);
+            await callAnthropic(model, apiKey, stream, systemPrompt, contentEl, controller.signal);
         }
     } catch (e) {
-        contentEl.innerHTML = `<span style="color:#ef4444">错误：${escapeHtml(e.message)}</span>`;
+        if (sessionId !== chatSessionId) return;
+        contentEl.innerHTML = `<div class="chat-request-error"><strong>请求未完成</strong><p>${chatEscapeHtml(e.message)}</p><small>请检查访问 Key、所选模型与服务商连接后重试。</small></div>`;
         chatHistory.pop();
     } finally {
-        isGenerating = false;
-        document.getElementById('sendBtn').disabled = false;
-        scrollToBottom();
+        sendButton.disabled = false;
+        if (sessionId === chatSessionId) {
+            isGenerating = false;
+            chatRequestController = null;
+            scrollToBottom();
+        }
     }
 }
 
-async function callOpenAI(model, apiKey, stream, systemPrompt, contentEl) {
+async function callOpenAI(model, apiKey, stream, systemPrompt, contentEl, signal) {
     const messages = [];
     if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
     messages.push(...chatHistory);
@@ -162,6 +211,7 @@ async function callOpenAI(model, apiKey, stream, systemPrompt, contentEl) {
             'Authorization': `Bearer ${apiKey}`,
         },
         body: JSON.stringify({ model, messages, stream }),
+        signal,
     });
 
     if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
@@ -199,10 +249,10 @@ async function callOpenAI(model, apiKey, stream, systemPrompt, contentEl) {
         contentEl.innerHTML = renderMarkdown(fullText);
     }
 
-    if (fullText) chatHistory.push({ role: 'assistant', content: fullText });
+    if (fullText && !signal?.aborted) chatHistory.push({ role: 'assistant', content: fullText });
 }
 
-async function callAnthropic(model, apiKey, stream, systemPrompt, contentEl) {
+async function callAnthropic(model, apiKey, stream, systemPrompt, contentEl, signal) {
     const messages = chatHistory.map(m => ({ role: m.role, content: m.content }));
     const body = { model, messages, stream };
     if (systemPrompt) body.system = systemPrompt;
@@ -215,6 +265,7 @@ async function callAnthropic(model, apiKey, stream, systemPrompt, contentEl) {
             'anthropic-version': '2023-06-01',
         },
         body: JSON.stringify(body),
+        signal,
     });
 
     if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
@@ -258,7 +309,7 @@ async function callAnthropic(model, apiKey, stream, systemPrompt, contentEl) {
         contentEl.innerHTML = buildAnthropicHTML(thinkingText, fullText, false);
     }
 
-    if (fullText) chatHistory.push({ role: 'assistant', content: fullText });
+    if (fullText && !signal?.aborted) chatHistory.push({ role: 'assistant', content: fullText });
 }
 
 function buildAnthropicHTML(thinking, text, streaming) {
@@ -269,7 +320,7 @@ function buildAnthropicHTML(thinking, text, streaming) {
                 <span class="thinking-toggle">▶</span>
                 <span>思考过程</span>
             </div>
-            <div class="thinking-content">${escapeHtml(thinking)}</div>
+            <div class="thinking-content">${chatEscapeHtml(thinking)}</div>
         </div>`;
     }
     html += renderMarkdown(text);
@@ -330,7 +381,7 @@ function renderThumbs() {
     const zone = document.getElementById('imgUploadZone');
     if (!zone) return;
     const hint = uploadedImages.length === 0
-        ? '<span class="img-upload-hint">📎 点击或拖入参考图进行图生图（最多 16 张）</span>'
+        ? '<span class="img-upload-hint">点击或拖入参考图进行图生图（最多 16 张）</span>'
         : '';
     const thumbs = uploadedImages.map((img, i) => `
         <div class="img-thumb-wrap">
@@ -343,7 +394,7 @@ function renderThumbs() {
     zone.innerHTML = hint + thumbs + count;
 }
 
-async function callImageGen(model, apiKey, prompt, contentEl) {
+async function callImageGen(model, apiKey, prompt, contentEl, signal) {
     const resp = await fetch(proxyUrl('/v1/images/generations'), {
         method: 'POST',
         headers: {
@@ -351,6 +402,7 @@ async function callImageGen(model, apiKey, prompt, contentEl) {
             'Authorization': `Bearer ${apiKey}`,
         },
         body: JSON.stringify({ model, prompt, n: 1 }),
+        signal,
     });
 
     if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
@@ -362,13 +414,13 @@ async function callImageGen(model, apiKey, prompt, contentEl) {
     const src = item.b64_json ? `data:image/png;base64,${item.b64_json}` : item.url;
     if (!src) throw new Error('响应中无图像 URL 或 base64 数据');
 
-    let html = `<img class="msg-image" src="${escapeHtml(src)}" alt="generated image" onclick="window.open(this.src,'_blank')">`;
-    if (item.revised_prompt) html += `<div class="revised-prompt">✏️ ${escapeHtml(item.revised_prompt)}</div>`;
+    let html = `<img class="msg-image" src="${chatEscapeHtml(src)}" alt="generated image" onclick="window.open(this.src,'_blank')">`;
+    if (item.revised_prompt) html += `<div class="revised-prompt">✏️ ${chatEscapeHtml(item.revised_prompt)}</div>`;
     contentEl.innerHTML = html;
-    chatHistory.pop();
+    if (!signal?.aborted) chatHistory.pop();
 }
 
-async function callImageEdit(model, apiKey, prompt, contentEl, imageFiles) {
+async function callImageEdit(model, apiKey, prompt, contentEl, imageFiles, signal) {
     const form = new FormData();
     form.append('model', model);
     form.append('prompt', prompt);
@@ -379,6 +431,7 @@ async function callImageEdit(model, apiKey, prompt, contentEl, imageFiles) {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${apiKey}` },
         body: form,
+        signal,
     });
 
     if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
@@ -389,9 +442,9 @@ async function callImageEdit(model, apiKey, prompt, contentEl, imageFiles) {
 
     let html = items.map(item => {
         const src = item.b64_json ? `data:image/png;base64,${item.b64_json}` : item.url;
-        return `<img class="msg-image" src="${escapeHtml(src)}" alt="edited image" onclick="window.open(this.src,'_blank')">`;
+        return `<img class="msg-image" src="${chatEscapeHtml(src)}" alt="edited image" onclick="window.open(this.src,'_blank')">`;
     }).join('');
-    if (items[0]?.revised_prompt) html += `<div class="revised-prompt">✏️ ${escapeHtml(items[0].revised_prompt)}</div>`;
+    if (items[0]?.revised_prompt) html += `<div class="revised-prompt">✏️ ${chatEscapeHtml(items[0].revised_prompt)}</div>`;
     contentEl.innerHTML = html;
-    chatHistory.pop();
+    if (!signal?.aborted) chatHistory.pop();
 }

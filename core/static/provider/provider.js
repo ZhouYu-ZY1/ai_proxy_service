@@ -241,10 +241,12 @@ function getModelProviderRequestData() {
 async function loadConfig() {
     try {
         const resp = await adminFetch(apiUrl("/config"));
+        if (!resp.ok) throw new Error('无法读取服务商配置');
         configData = await resp.json();
         render();
     } catch (e) {
         showToast("加载配置失败: " + e.message, "error");
+        throw e;
     }
 }
 
@@ -293,12 +295,12 @@ function render() {
             const timeoutSeconds = cfg.timeout_seconds ?? 300;
             return `
                 <div class="current-image-slot">
-                    <div class="label">Slot ${idx + 1}</div>
-                    <div class="value">${provider ? provider.name : "未选择"}</div>
-                    <div class="value muted">${provider ? provider.base_url : "-"}</div>
-                    <div class="value muted">${provider ? maskKey(key) + (remark ? " (" + remark + ")" : "") : "-"}</div>
-                    <div class="value muted">${cfg.model || "按模型映射"}</div>
-                    <div class="slot-controls">
+                    <div class="label"><span class="route-node"></span>线路 ${idx + 1}</div>
+                    <div class="value route-provider-name">${escapeHtml(provider ? provider.name : "服务商已失效")}</div>
+                    <div class="value muted route-url">${escapeHtml(provider ? provider.base_url : "请重新分配服务商")}</div>
+                    <div class="value muted">${escapeHtml(provider?.key_rotation_enabled ? "按服务商 Key 列表轮换" : provider ? maskKey(key) + (remark ? " (" + remark + ")" : "") : "-")}</div>
+                    <div class="route-model">${escapeHtml(cfg.model || "跟随模型映射")}</div>
+                    <details class="route-tuning"><summary>重试 ${retryAttempts} 次 · 超时 ${timeoutSeconds} 秒</summary><div class="slot-controls">
                         <div class="retry-control">
                             <span class="retry-label">重试</span>
                             <input type="number" class="retry-input" min="1" max="10" value="${retryAttempts}"
@@ -313,21 +315,21 @@ function render() {
                                    onclick="event.stopPropagation();">
                             <span class="retry-unit">秒</span>
                         </div>
-                    </div>
+                    </div></details>
                 </div>
             `;
         }).join("");
     }
 
     msgContainer.innerHTML = `
-        <div class="slot-group-label">OpenAI</div>
-        ${renderSlots(getActiveOpenaiConfigs(), "saveOpenaiSlotRetryAttempts", "saveOpenaiSlotTimeout")}
-        <div class="slot-group-label">Anthropic</div>
-        ${renderSlots(getActiveAnthropicConfigs(), "saveAnthropicSlotRetryAttempts", "saveAnthropicSlotTimeout")}
+        <section class="route-protocol"><div class="route-protocol-title"><span class="protocol-mark">O</span><strong>OpenAI</strong><span>Chat / Responses</span></div><div class="route-slots">
+        ${renderSlots(getActiveOpenaiConfigs(), "saveOpenaiSlotRetryAttempts", "saveOpenaiSlotTimeout") || '<div class="route-empty">尚未分配线路<span>在下方服务商卡片中指定 OpenAI 线路。</span></div>'}</div></section>
+        <section class="route-protocol"><div class="route-protocol-title"><span class="protocol-mark">A</span><strong>Anthropic</strong><span>Messages</span></div><div class="route-slots">
+        ${renderSlots(getActiveAnthropicConfigs(), "saveAnthropicSlotRetryAttempts", "saveAnthropicSlotTimeout") || '<div class="route-empty">尚未分配线路<span>在下方服务商卡片中指定 Claude 线路。</span></div>'}</div></section>
     `;
 
     const imageConfigs = getActiveImageConfigs();
-    imageContainer.innerHTML = imageConfigs.map((cfg, idx) => {
+    imageContainer.innerHTML = '<div class="route-protocol-title"><span class="protocol-mark">I</span><strong>Images</strong><span>Generation / Edit</span></div><div class="route-slots">' + (imageConfigs.map((cfg, idx) => {
         const provider = configData.providers.find(p => p.id === cfg.provider_id);
         const keyIndex = cfg.key_index ?? provider?.active_key_index ?? 0;
         const entry = provider ? (provider.keys || [])[keyIndex] : null;
@@ -335,14 +337,14 @@ function render() {
         const remark = entry ? getKeyRemark(entry) : "";
         return `
             <div class="current-image-slot">
-                <div class="label">Slot ${idx + 1}</div>
-                <div class="value">${provider ? provider.name : "-"}</div>
-                <div class="value muted">${provider ? provider.base_url : "-"}</div>
-                <div class="value muted">${maskKey(key)}${remark ? " (" + remark + ")" : ""}</div>
-                <div class="value muted">${cfg.model || "未覆盖模型"}</div>
+                <div class="label"><span class="route-node"></span>线路 ${idx + 1}</div>
+                <div class="value route-provider-name">${escapeHtml(provider ? provider.name : "服务商已失效")}</div>
+                <div class="value muted route-url">${escapeHtml(provider ? provider.base_url : "请重新分配服务商")}</div>
+                <div class="value muted">${escapeHtml(maskKey(key))}${remark ? " (" + escapeHtml(remark) + ")" : ""}</div>
+                <div class="route-model">${escapeHtml(cfg.model || "跟随请求模型")}</div>
             </div>
         `;
-    }).join("");
+    }).join("") || '<div class="route-empty">尚未分配线路<span>切换到“图像生成”，为服务商指定线路。</span></div>') + '</div>';
 
     renderProviderCards();
 }
@@ -878,7 +880,7 @@ async function fetchProviderModels() {
         showToast("获取模型失败：" + e.message, "error");
     } finally {
         btn.disabled = false;
-        btn.textContent = "⬇ 获取服务商模型";
+        btn.textContent = "获取服务商模型";
     }
 }
 
@@ -946,8 +948,8 @@ async function testTierModel(type, tier) {
 
 function collectBatchTestModels() {
     const groups = [
-        { type: "openai", title: "⚫ OpenAI 兼容", endpoint: getOpenaiTestEndpoint() },
-        { type: "anthropic", title: "🟠 Anthropic 兼容", endpoint: "/v1/messages" },
+        { type: "openai", title: "OpenAI 兼容", endpoint: getOpenaiTestEndpoint() },
+        { type: "anthropic", title: "Anthropic 兼容", endpoint: "/v1/messages" },
     ];
     return groups.map(group => {
         const seen = new Set();
@@ -995,7 +997,7 @@ function showBatchModelTestModal() {
                 ${group.models.map(item => `
                     <div class="test-model-row" data-type="${group.type}" data-model="${escapeModelText(item.model)}">
                         <input class="test-model-check" type="checkbox" checked onchange="updateBatchTestCount()">
-                        <span class="test-model-name" title="${escapeModelText(item.model)}">${escapeModelText(item.model)}${item.tierLabel ? `<span class="test-tier-tag">${item.tierLabel}</span>` : ""}</span>
+                        <span class="test-model-name" title="${escapeModelText(item.model)}"><span class="test-model-id">${escapeModelText(item.model)}</span>${item.tierLabel ? `<span class="test-tier-tag">${item.tierLabel}</span>` : ""}</span>
                         <span class="test-status">未测试</span>
                         <button class="btn btn-outline test-one" onclick="testOneBatchRow(this)">测试</button>
                     </div>
@@ -1218,6 +1220,30 @@ function onImageModelCustomInput(inputEl, slot) {
     saveImageSlotModel(slot, inputEl.value);
 }
 
+let providerCardsObserver = null;
+
+function observeProviderCards(list) {
+    providerCardsObserver?.disconnect();
+    providerCardsObserver = null;
+    const cards = Array.from(list.querySelectorAll('.provider-card'));
+    const masonry = cards.length > 0 && typeof ResizeObserver === 'function';
+    list.classList.toggle('is-masonry', masonry);
+    if (!masonry) return;
+    const reflow = () => {
+        if (!list.isConnected) {
+            observer.disconnect();
+            return;
+        }
+        const gap = parseFloat(window.getComputedStyle(list).getPropertyValue('--provider-card-gap')) || 18;
+        const spans = cards.map(card => Math.ceil(card.getBoundingClientRect().height + gap));
+        cards.forEach((card, index) => {card.style.gridRowEnd = 'span ' + spans[index];});
+    };
+    const observer = new ResizeObserver(reflow);
+    providerCardsObserver = observer;
+    reflow();
+    cards.forEach(card => observer.observe(card));
+}
+
 function renderProviderCards() {
     if (!configData) return;
     renderProviderFilterBar();
@@ -1265,13 +1291,14 @@ function renderProviderCards() {
         });
     updateProviderSearchCount(sorted.length);
     if (sorted.length === 0) {
-        if (providerSearchKeyword) {
-            list.innerHTML = `<div class="provider-empty">没有名称或描述匹配「${escapeHtml(providerSearchKeyword)}」的服务商</div>`;
+        if (providerSearchKeyword || selectedProviderTags.length) {
+            list.innerHTML = emptyStateMarkup({title: '没有匹配的服务商', description: providerSearchKeyword ? `没有找到与“${providerSearchKeyword}”匹配的服务商，试试其他关键词或清除筛选。` : '当前标签组合下没有服务商，可以清除筛选查看全部。', icon: 'search', action: 'reset-providers', actionLabel: '清除筛选'});
         } else {
             list.innerHTML = currentProviderTab === 'archive'
-                ? '<div class="provider-empty">归档列表为空</div>'
-                : '<div class="provider-empty">没有匹配当前标签的服务商</div>';
+                ? emptyStateMarkup({title: '还没有归档的服务商', description: '暂时不用的服务商可以归档，连接信息与模型映射会保留，随时可以恢复。', icon: 'archive'})
+                : emptyStateMarkup({title: '连接你的第一个服务商', description: '添加服务商的 API 地址与 Key，然后为 OpenAI、Anthropic 或图像生成分配线路。', icon: 'route', action: 'add-provider', actionLabel: '添加服务商'});
         }
+        observeProviderCards(list);
         return;
     }
     sorted.forEach(provider => {
@@ -1300,7 +1327,7 @@ function renderProviderCards() {
                     </div>
                 </div>
                 ${provider.description ? `<div class="provider-desc">${highlightProviderText(provider.description)}</div>` : ""}
-                <div class="url">${provider.base_url}</div>
+                <div class="url">${escapeHtml(provider.base_url)}</div>
                 <div class="archive-summary">保留 ${keyCount} 个 Key · ${provider.model_map ? "已配置独立模型映射" : "使用全局模型映射"}</div>
                 <div class="card-actions">
                     <div class="card-action-section card-management">
@@ -1344,8 +1371,8 @@ function renderProviderCards() {
             keysHtml += `
                 <div class="key-item ${isActiveKey && isActive ? "active-key" : ""}" onclick="event.stopPropagation(); ${keyClick}">
                     <div class="key-radio"></div>
-                    <div class="key-text">${maskKey(keyVal)}</div>
-                    ${remark ? `<div class="key-remark" title="${remark}">${remark}</div>` : ""}
+                    <div class="key-text">${escapeHtml(maskKey(keyVal))}</div>
+                    ${remark ? `<div class="key-remark" title="${escapeHtml(remark)}">${escapeHtml(remark)}</div>` : ""}
                     <div class="key-actions">
                         <button class="btn btn-ghost" onclick="event.stopPropagation(); showEditRemarkModal('${provider.id}', ${idx})" title="编辑备注">&#9998;</button>
                         <button class="btn btn-ghost" onclick="event.stopPropagation(); removeKey('${provider.id}', ${idx})" title="删除">&#10005;</button>
@@ -1360,7 +1387,7 @@ function renderProviderCards() {
         if (currentProviderTab === 'message') {
             slotAssignmentHtml = `
                 <div class="card-action-section slot-assignment">
-                    <span class="card-action-label">分配 Slot</span>
+                    <span class="card-action-label">分配线路</span>
                     <div class="slot-groups">
                         <div class="slot-group">
                             <span class="slot-group-name">OpenAI</span>
@@ -1378,7 +1405,7 @@ function renderProviderCards() {
         } else {
             slotAssignmentHtml = `
                 <div class="card-action-section slot-assignment">
-                    <span class="card-action-label">分配 Slot</span>
+                    <span class="card-action-label">分配线路</span>
                     <div class="slot-groups">
                         <div class="slot-group">
                             <span class="slot-group-name">生图</span>
@@ -1419,9 +1446,9 @@ function renderProviderCards() {
                 </div>
             </div>
             ${provider.description ? `<div class="provider-desc">${highlightProviderText(provider.description)}</div>` : ""}
-            <div class="url">${provider.base_url}</div>
+            <div class="url">${escapeHtml(provider.base_url)}</div>
             ${imageModelHtml}
-            <div class="key-list">${keysHtml || '<div style="color:#94a3b8;font-size:13px;text-align:center;padding:16px;">暂无 API Key</div>'}</div>
+            <div class="key-list">${keysHtml || '<div class="key-list-empty">尚未添加 API Key · 添加后即可分配线路</div>'}</div>
             <div class="card-actions">
                 ${slotAssignmentHtml}
                 <div class="card-action-section card-management">
@@ -1437,6 +1464,7 @@ function renderProviderCards() {
         `;
         list.appendChild(card);
     });
+    observeProviderCards(list);
     if (currentProviderTab === "image") {
         sorted.filter(provider => activeImageIds.includes(provider.id))
             .forEach(provider => { void fetchImageProviderModels(provider.id); });
@@ -1708,6 +1736,8 @@ document.querySelectorAll(".modal-overlay:not([data-static])").forEach(overlay =
 });
 
 function initProviderPage() {
+    const overview = document.getElementById('currentConfig');
+    if (overview) overview.open = !window.matchMedia('(max-width: 760px)').matches;
     currentProviderTab = 'message';
     document.querySelectorAll('.inline-tab').forEach(el => {
         el.classList.toggle('active', el.dataset.tab === 'message');

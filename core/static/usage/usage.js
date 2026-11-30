@@ -36,6 +36,7 @@ function selectedUsageKey() {
 
 async function loadUsageKeys() {
     try {
+        if (stability$("usageKeyError")) stability$("usageKeyError").hidden = true;
         const response = await adminFetch(apiUrl("/usage/keys"));
         if (!response.ok) throw new Error(await response.text());
         const data = await response.json();
@@ -45,7 +46,7 @@ async function loadUsageKeys() {
             `${item.name}${item.deleted ? "（已删除）" : !item.enabled && item.id !== "unauthenticated" ? "（已禁用）" : ""}`, item.id,
         )));
         select.value = data.items.some(item => item.id === current) ? current : "all";
-    } catch (error) { showToast(`加载 Key 筛选失败：${error.message}`, "error"); }
+    } catch (error) { if (stability$("usageKeyError")) stability$("usageKeyError").hidden = false; showToast(`加载 Key 筛选失败：${error.message}`, "error"); }
 }
 
 function updateUsageKeyHint() {
@@ -57,6 +58,7 @@ function updateUsageKeyHint() {
 
 async function loadUsageStats() {
     const loadId = ++usageStatsLoadId;
+    if (stability$("usageStatsError")) stability$("usageStatsError").hidden = true;
     try {
         const key = selectedUsageKey();
         const query = key === "all" ? "" : `?${new URLSearchParams({access_key_id: key, timezone_offset_minutes: String(-new Date().getTimezoneOffset())})}`;
@@ -69,7 +71,15 @@ async function loadUsageStats() {
         stability$("usageTodayRequests").textContent = formatNumber(data.today_requests);
         stability$("usageTodayTokens").textContent = formatTokenNumber(data.today_tokens);
         stability$("usageUpdatedAt").textContent = `最后更新：${formatUsageTime(data.updated_at)}`;
-    } catch (error) { showToast(`加载使用数据失败：${error.message}`, "error"); }
+        if (stability$("usageEmptyGuide")) stability$("usageEmptyGuide").hidden = Number(data.total_requests) > 0;
+    } catch (error) {
+        if (loadId !== usageStatsLoadId) return;
+        ['usageTotalTokens', 'usageTotalRequests', 'usageTodayRequests', 'usageTodayTokens'].forEach(id => {if (stability$(id)) stability$(id).textContent = '—';});
+        if (stability$('usageStatsError')) stability$('usageStatsError').hidden = false;
+        if (stability$('usageEmptyGuide')) stability$('usageEmptyGuide').hidden = true;
+        if (stability$('usageUpdatedAt')) stability$('usageUpdatedAt').textContent = '未能获取最新数据';
+        showToast(`加载使用数据失败：${error.message}`, 'error');
+    }
 }
 
 function readStabilityRange() {
@@ -101,8 +111,17 @@ function setStabilityDates(range) {
     start.setDate(start.getDate() - days + 1);
     startInput.value = dayKey(start);
 }
-function syncModelOptions(models) { const select = stability$("stabilityModel"); const current = select.value; select.replaceChildren(new Option("全部模型", "all"), ...models.map(item => new Option(item.model, item.model))); select.value = models.some(item => item.model === current) ? current : "all"; }
-function renderStabilityMetrics(summary) { stability$("stabilityTotal").textContent = formatNumber(summary.total); stability$("stabilitySuccessRate").textContent = pct(summary.success_rate); stability$("stabilityFirstTokenLatency").textContent = formatLatency(summary.average_first_token_latency_ms); stability$("stabilityTotalLatency").textContent = formatLatency(summary.average_total_latency_ms); stability$("stabilityFails").textContent = formatNumber(summary.failed); stability$("stabilitySuccessHint").textContent = summary.total ? `${formatNumber(summary.success)} 次成功` : "暂无请求记录"; stability$("stabilityFirstTokenLatencyHint").textContent = summary.average_first_token_latency_ms == null ? "暂无首字数据" : "统计首个文本或工具调用增量"; stability$("stabilityTotalLatencyHint").textContent = summary.total ? "请求完成前的平均耗时" : "暂无耗时数据"; stability$("stabilityFailHint").textContent = summary.failed ? "请查看失败明细" : "当前筛选内无失败请求"; }
+function syncModelOptions(models) {
+    const select = stability$("stabilityModel");
+    const current = select.value || "all";
+    const options = models.map(item => new Option(item.model, item.model));
+    if (current !== "all" && !models.some(item => item.model === current)) {
+        options.unshift(new Option(current + "（当前筛选）", current));
+    }
+    select.replaceChildren(new Option("全部模型", "all"), ...options);
+    select.value = current;
+}
+function renderStabilityMetrics(summary) { stability$("stabilityTotal").textContent = formatNumber(summary.total); stability$("stabilitySuccessRate").textContent = summary.total ? pct(summary.success_rate) : "—"; stability$("stabilityFirstTokenLatency").textContent = formatLatency(summary.average_first_token_latency_ms); stability$("stabilityTotalLatency").textContent = formatLatency(summary.average_total_latency_ms); stability$("stabilityFails").textContent = formatNumber(summary.failed); stability$("stabilitySuccessHint").textContent = summary.total ? `${formatNumber(summary.success)} 次成功` : "暂无请求记录"; stability$("stabilityFirstTokenLatencyHint").textContent = summary.average_first_token_latency_ms == null ? "暂无首字数据" : "统计首个文本或工具调用增量"; stability$("stabilityTotalLatencyHint").textContent = summary.total ? "请求完成前的平均耗时" : "暂无耗时数据"; stability$("stabilityFailHint").textContent = summary.failed ? "请查看失败明细" : "当前筛选内无失败请求"; }
 function renderStabilityChart(trend) {
     const svg = stability$("stabilityChart");
     const ns = "http://www.w3.org/2000/svg";
@@ -110,7 +129,14 @@ function renderStabilityChart(trend) {
     stability$("stabilityChartLabel").textContent = trend.length
         ? `${formatTrendHour(trend[0].hour)} 至 ${formatTrendHour(trend.at(-1).hour)} · 按小时汇总`
         : "当前筛选没有请求记录";
-    if (!trend.length) {
+    const hasData = trend.some(item => item.total > 0);
+    svg.style.display = hasData ? '' : 'none';
+    const empty = stability$('stabilityChartEmpty');
+    if (empty) {
+        empty.hidden = hasData;
+        if (!hasData) empty.innerHTML = emptyStateMarkup({title: '当前范围内没有请求', description: '试试其他时间或筛选条件，模型请求完成后会在这里显示趋势。', icon: 'chart', action: 'reset-usage', actionLabel: '重置筛选'});
+    }
+    if (!hasData) {
         const text = document.createElementNS(ns, "text");
         text.setAttribute("x", "360");
         text.setAttribute("y", "130");
@@ -121,9 +147,9 @@ function renderStabilityChart(trend) {
         return;
     }
 
-    const width = 720, height = 260, left = 42, right = 14, top = 18, bottom = 34;
+    const width = 720, height = 260, left = 46, right = 46, top = 18, bottom = 34;
     const innerWidth = width - left - right, innerHeight = height - top - bottom;
-    const maxRequests = Math.max(1, ...trend.map(item => item.total));
+    const maxRequests = Math.max(4, Math.ceil(Math.max(...trend.map(item => item.total)) / 4) * 4);
     const timestamps = trend.map(item => new Date(item.hour).getTime());
     const firstTimestamp = timestamps[0], lastTimestamp = timestamps.at(-1);
     const timeSpan = lastTimestamp - firstTimestamp;
@@ -142,18 +168,28 @@ function renderStabilityChart(trend) {
         line.setAttribute("x2", width - right);
         line.setAttribute("y1", y);
         line.setAttribute("y2", y);
-        line.setAttribute("stroke", "#e8eef6");
+        line.setAttribute("stroke", "var(--border-color)");
+        line.setAttribute('stroke-dasharray', '3 5');
+        [[left - 10, 'end', formatNumber(Math.round(value * maxRequests))], [width - right + 10, 'start', `${value * 100}%`]].forEach(([x, anchor, label]) => {
+            const text = document.createElementNS(ns, 'text');
+            text.setAttribute('x', x); text.setAttribute('y', y + 3); text.setAttribute('text-anchor', anchor);
+            text.setAttribute('fill', 'var(--text-muted)'); text.setAttribute('font-size', '11'); text.textContent = label; svg.append(text);
+        });
         svg.append(line);
     });
 
     const requestPoints = trend.map((item, index) => pos(item.total, index, maxRequests));
     const ratePoints = trend.map((item, index) => pos(item.success_rate, index, 100));
-    [[requestPoints, "#2563eb"], [ratePoints, "#10b981"]].forEach(([points, color]) => {
+    const area = document.createElementNS(ns, 'polygon');
+    area.setAttribute('points', `${left},${height - bottom} ${requestPoints.map(point => point.join(',')).join(' ')} ${requestPoints.at(-1)[0]},${height - bottom}`);
+    area.setAttribute('fill', 'var(--accent-soft)'); area.setAttribute('opacity', '.7'); svg.append(area);
+    [[requestPoints, "var(--accent-primary)"], [ratePoints, "var(--chart-success)"]].forEach(([points, color]) => {
         const line = document.createElementNS(ns, "polyline");
         line.setAttribute("points", points.map(point => point.join(",")).join(" "));
         line.setAttribute("fill", "none");
         line.setAttribute("stroke", color);
-        line.setAttribute("stroke-width", "2.5");
+        line.setAttribute("stroke-width", "2");
+        if (points === ratePoints) line.setAttribute("stroke-dasharray", "5 4");
         svg.append(line);
     });
 
@@ -172,15 +208,15 @@ function renderStabilityChart(trend) {
     const labelStep = Math.max(1, Math.ceil(trend.length / 6));
     trend.forEach((item, index) => {
         const hourLabel = formatTrendHour(item.hour);
-        appendPoint(requestPoints[index], "#2563eb", `${hourLabel}：${item.total} 个请求`);
-        appendPoint(ratePoints[index], "#10b981", `${hourLabel}：成功率 ${pct(item.success_rate)}`);
+        appendPoint(requestPoints[index], "var(--accent-primary)", `${hourLabel}：${item.total} 个请求`);
+        appendPoint(ratePoints[index], "var(--chart-success)", `${hourLabel}：成功率 ${pct(item.success_rate)}`);
         if (index % labelStep !== 0 && index !== trend.length - 1) return;
         const label = document.createElementNS(ns, "text");
         label.setAttribute("x", xAt(index));
         label.setAttribute("y", height - 10);
         label.setAttribute("text-anchor", "middle");
-        label.setAttribute("fill", "#94a3b8");
-        label.setAttribute("font-size", "10");
+        label.setAttribute("fill", "var(--text-muted)");
+        label.setAttribute("font-size", "11");
         label.textContent = hourLabel;
         svg.append(label);
     });
@@ -193,8 +229,8 @@ function renderStabilityModels(models = stabilityModels) {
     stabilityModelsPage = Math.min(Math.max(1, stabilityModelsPage), pages);
     container.replaceChildren();
     if (!stabilityModels.length) {
-        container.textContent = "暂无模型请求记录";
-        container.className = "empty-state";
+        container.innerHTML = emptyStateMarkup({title: '暂无模型表现数据', description: '当前范围内的请求会按模型汇总在这里。', icon: 'grid'});
+        container.className = 'models-empty';
         pagination.hidden = true;
         return;
     }
@@ -227,8 +263,8 @@ function renderStabilityRequests(requests, pagination) {
         const row = body.insertRow();
         const cell = row.insertCell();
         cell.colSpan = 10;
-        cell.className = "empty-state";
-        cell.textContent = "没有符合条件的请求";
+        cell.className = 'requests-empty';
+        cell.innerHTML = emptyStateMarkup({title: '没有符合条件的请求', description: '尝试扩大时间范围，或重置模型与状态筛选。', icon: 'search', action: 'reset-usage', actionLabel: '重置筛选'});
         return;
     }
     requests.forEach(item => {
@@ -248,12 +284,19 @@ function renderStabilityRequests(requests, pagination) {
         cells.forEach(([value, className]) => {
             const cell = row.insertCell();
             cell.textContent = value;
-            if (className) cell.className = className;
+            cell.title = value;
+            if (className.startsWith('status-code')) {
+                cell.textContent = '';
+                const badge = document.createElement('span'); badge.className = className; badge.textContent = value; cell.append(badge);
+            } else if (className) cell.className = className;
         });
     });
 }
 async function loadStability() {
     const loadId = ++stabilityLoadId;
+    const content = stability$('stabilityContent');
+    content?.setAttribute?.('aria-busy', 'true');
+    if (stability$('stabilityLoadError')) stability$('stabilityLoadError').hidden = true;
     const params = new URLSearchParams({
         start_date: stability$("stabilityStart").value,
         end_date: stability$("stabilityEnd").value,
@@ -268,6 +311,7 @@ async function loadStability() {
         if (!response.ok) throw new Error(await response.text());
         const data = await response.json();
         if (loadId !== stabilityLoadId || !stability$("stabilityErrorRows")) return;
+        if (content) content.hidden = false;
         stabilityPage = data.pagination.page;
         syncModelOptions(data.models);
         renderStabilityMetrics(data.summary);
@@ -275,8 +319,11 @@ async function loadStability() {
         renderStabilityModels(data.models);
         renderStabilityRequests(data.requests, data.pagination);
     } catch (error) {
-        showToast(`加载请求稳定性失败：${error.message}`, "error");
-    }
+        if (loadId !== stabilityLoadId) return;
+        if (content) content.hidden = true;
+        if (stability$('stabilityLoadError')) stability$('stabilityLoadError').hidden = false;
+        showToast(`加载请求稳定性失败：${error.message}`, 'error');
+    } finally {if (loadId === stabilityLoadId) content?.setAttribute?.('aria-busy', 'false');}
 }
 async function initUsagePage() {
     await loadUsageKeys();

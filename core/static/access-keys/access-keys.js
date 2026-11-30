@@ -28,15 +28,28 @@ function accessKeyProtocolSummary(slots) {
     }).join("");
 }
 
+function filterAccessKeys(items, query = '', status = 'all') {
+    const keyword = query.trim().toLowerCase();
+    return items.filter(item => (!keyword || item.name.toLowerCase().includes(keyword))
+        && (status === 'all' || (status === 'enabled' ? item.enabled : !item.enabled)));
+}
+
 function renderAccessKeys() {
+    const query = document.getElementById('accessKeySearch')?.value || '';
+    const status = document.getElementById('accessKeyStatus')?.value || 'all';
+    const visible = filterAccessKeys(accessKeyItems, query, status);
     document.getElementById("accessKeyCount").textContent = `共 ${accessKeyItems.length} 个`;
-    document.getElementById("accessKeyList").innerHTML = accessKeyItems.length ? accessKeyItems.map((item, index) => `
-        <article class="access-key-card">
+    document.getElementById("accessKeyList").innerHTML = visible.length ? visible.map(item => {const index = accessKeyItems.indexOf(item); return `
+        <article class="access-key-card ${item.enabled ? '' : 'is-disabled'}">
             <div class="access-key-card-heading"><div><h3>${accessKeyEscape(item.name)} <span class="access-key-badge ${item.enabled ? "is-enabled" : ""}">${item.enabled ? "已启用" : "已禁用"}</span></h3><code>${accessKeyEscape(item.masked_key)}</code></div>
                 <div class="access-key-actions"><button class="btn btn-outline" type="button" onclick="editAccessKey(${index})">编辑</button><button class="btn btn-ghost" type="button" onclick="toggleAccessKey(${index})">${item.enabled ? "禁用" : "启用"}</button><button class="btn btn-ghost access-key-error" type="button" onclick="removeAccessKey(${index})">删除</button></div></div>
             <div class="access-key-protocols"><div><h4>OpenAI</h4>${accessKeyProtocolSummary(item.openai)}</div><div><h4>Claude / Anthropic</h4>${accessKeyProtocolSummary(item.anthropic)}</div></div>
             ${item.invalid_providers.length ? '<p class="access-key-error">部分服务商已删除或归档，请重新选择；该 Key 不会回退到通用配置。</p>' : ""}
-        </article>`).join("") : '<div class="access-key-empty">尚未创建专用 Key。点击“新增专用 Key”为客户端配置独立服务商。</div>';
+        </article>`;}).join("") : accessKeyItems.length
+        ? emptyStateMarkup({title: '没有匹配的专用 Key', description: '试试其他客户端名称，或调整启用状态筛选。', icon: 'search', action: 'reset-keys', actionLabel: '清除筛选'})
+        : emptyStateMarkup(accessKeyProviders.some(item => !item.archived)
+            ? {title: '给每个客户端一把专用 Key', description: '为 Codex、Claude Code 或 Cursor 分配独立的服务商与模型，之后还可以按 Key 查看调用数据。', icon: 'key', action: 'new-key', actionLabel: '创建专用 Key'}
+            : {title: '先连接服务商，再分配访问权限', description: '添加一个上游服务商后，就能为不同客户端创建独立的专用 Key。', icon: 'route', action: 'open-providers', actionLabel: '配置服务商'});
 }
 
 async function initAccessKeysPage() {

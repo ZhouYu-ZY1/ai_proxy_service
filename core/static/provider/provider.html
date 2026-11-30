@@ -1,49 +1,53 @@
 <div class="page-header-row">
     <div class="page-header-left">
-        <div class="page-eyebrow">CURRENT CONFIG</div>
-        <h2 class="page-title">当前使用的配置</h2>
+        <div class="page-eyebrow">CONNECTIONS / PROVIDERS</div>
+        <h2 class="page-title">服务商配置</h2>
+        <p class="page-subtitle">管理上游服务商、API Key 与主备路由，让不同协议各就其位。</p>
     </div>
-    <button class="btn btn-primary" onclick="showAddProviderModal()">+ 添加服务商</button>
+    <button class="btn btn-primary" onclick="showAddProviderModal()"><span data-icon="plus"></span>添加服务商</button>
 </div>
 
-<div class="current-config" id="currentConfig">
+<details class="current-config" id="currentConfig" open>
+    <summary class="route-overview-heading"><span><strong>当前路由</strong><small>通用 Key 使用以下配置，专用 Key 可独立指定服务商。</small></span><span class="route-overview-hint">协议与线路 <span class="route-overview-chevron">⌄</span></span></summary>
     <div class="current-config-grid">
         <div class="current-col">
-            <div class="current-col-title">💬 消息服务商
-                <label class="toggle-switch" style="margin-left:12px;" title="消息并发请求">
+            <div class="current-col-title">消息服务
+                <div class="message-policies">
+                <label class="toggle-switch" title="消息并发请求">
                     <input type="checkbox" id="msgConcurrentToggle" onchange="toggleMessageConcurrent()">
                     <span class="toggle-slider"></span>
                     <span class="toggle-label">并发</span>
                 </label>
-                <label class="toggle-switch" style="margin-left:12px;" title="服务商自动切换">
+                <label class="toggle-switch" title="服务商自动切换">
                     <input type="checkbox" id="msgAutoSwitchToggle" onchange="toggleMessageAutoSwitch()">
                     <span class="toggle-slider"></span>
                     <span class="toggle-label">自动切换</span>
                 </label>
-                <label class="toggle-switch" style="margin-left:12px;" title="允许非流式请求直接发送至上游；关闭后会强制走流式上游并汇总返回">
+                <label class="toggle-switch" title="允许非流式请求直接发送至上游；关闭后会强制走流式上游并汇总返回">
                     <input type="checkbox" id="msgNonStreamToggle" onchange="toggleMessageNonStream()">
                     <span class="toggle-slider"></span>
                     <span class="toggle-label">非流式</span>
                 </label>
+                </div>
             </div>
             <div id="curMessageProviders" class="current-image-providers"></div>
         </div>
         <div class="current-divider"></div>
         <div class="current-col">
-            <div class="current-col-title">🖼 生图服务商</div>
+            <div class="current-col-title">图像生成</div>
             <div id="curImageProviders" class="current-image-providers"></div>
         </div>
     </div>
-</div>
+</details>
 
 <div class="list-toolbar">
     <div class="inline-tabs">
-        <button class="inline-tab active" data-tab="message" onclick="switchProviderTab('message')">💬 消息</button>
-        <button class="inline-tab" data-tab="image" onclick="switchProviderTab('image')">🖼 生图</button>
+        <button class="inline-tab active" data-tab="message" onclick="switchProviderTab('message')">消息服务</button>
+        <button class="inline-tab" data-tab="image" onclick="switchProviderTab('image')">图像生成</button>
         <button class="inline-tab" data-tab="archive" onclick="switchProviderTab('archive')">归档</button>
     </div>
     <div class="provider-search">
-        <span class="provider-search-icon">🔍</span>
+        <span class="provider-search-icon" data-icon="search"></span>
         <input type="text" id="providerSearchInput" placeholder="搜索名称 / 描述"
                autocomplete="off" spellcheck="false" aria-label="搜索服务商名称或描述"
                oninput="onProviderSearchInput(this.value)"

@@ -1,19 +1,22 @@
 <div class="access-keys-page">
     <div class="page-header-row">
         <div class="page-header-left">
+            <div class="page-eyebrow">ACCESS / CREDENTIALS</div>
             <h2 class="page-title">Key 配置</h2>
-            <p class="access-key-muted">为 Codex、Claude Code、Cursor 等客户端分配专用 Key，使用同一代理地址访问各自的服务商。</p>
+            <p class="page-subtitle">为不同客户端分配专用凭证，共用一个入口，各自选择服务商与模型。</p>
         </div>
-        <button class="btn btn-primary" type="button" onclick="editAccessKey()">+ 新增专用 Key</button>
+        <button class="btn btn-primary" type="button" onclick="editAccessKey()"><span data-icon="plus"></span>新增专用 Key</button>
     </div>
     <section class="access-key-general" aria-label="通用 Key">
-        <div><h3>通用 Key <span class="access-key-badge">当前管理凭证</span></h3>
+        <div class="access-key-general-icon" data-icon="shield"></div>
+        <div class="access-key-general-content"><h3>通用 Key <span class="access-key-badge">管理权限</span></h3>
             <p>使用“服务商配置”页面的现有主备、模型和生图配置，同时拥有管理权限。</p>
         </div>
         <code id="accessKeyGeneralMask"></code>
     </section>
     <div class="access-key-list-heading"><h3>专用 Key</h3><span id="accessKeyCount" class="access-key-muted"></span></div>
-    <p class="access-key-muted">仅允许消息和模型列表接口；并发、自动切换与非流式策略沿用全局设置。未配置的协议不可访问。</p>
+    <p class="access-key-muted">专用 Key 仅可调用消息与模型列表接口，不具备管理权限。未配置的协议不可访问。</p>
+    <div class="access-key-toolbar"><label class="access-key-search"><span data-icon="search"></span><input id="accessKeySearch" type="search" placeholder="搜索客户端名称" aria-label="搜索专用 Key" oninput="renderAccessKeys()"></label><select id="accessKeyStatus" aria-label="筛选 Key 状态" onchange="renderAccessKeys()"><option value="all">全部状态</option><option value="enabled">已启用</option><option value="disabled">已禁用</option></select></div>
     <div id="accessKeyList" class="access-key-list" aria-live="polite"></div>
 </div>
 
@@ -21,6 +24,7 @@
     <div class="modal access-key-modal" role="dialog" aria-modal="true" aria-labelledby="accessKeyEditorTitle">
         <form onsubmit="event.preventDefault(); saveAccessKey()">
             <h2 id="accessKeyEditorTitle">新增专用 Key</h2>
+            <p class="modal-intro">为客户端指定协议与主备服务商，上游凭证轮换沿用服务商自身的配置。</p>
             <div class="access-key-editor-fields">
                 <div class="form-group"><label for="accessKeyName">名称</label><input id="accessKeyName" maxlength="80" placeholder="例如：Codex" required></div>
                 <label class="access-key-enabled"><input id="accessKeyEnabled" type="checkbox" checked>启用此 Key</label>

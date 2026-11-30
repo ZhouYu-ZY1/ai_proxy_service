@@ -11,6 +11,7 @@ tests/*
 !tests/test_image_model_discovery.js
 !tests/test_image_model_mapping.py
 !tests/test_usage_number_format.js
+!tests/test_dashboard_ui.js
 
 
 __pycache__/

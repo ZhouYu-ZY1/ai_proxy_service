@@ -1,24 +1,25 @@
 <div class="proxy-page">
     <div class="page-header-row proxy-page-header">
         <div class="page-header-left">
-            <div class="page-eyebrow">CHAT ROUTES</div>
+            <div class="page-eyebrow">NETWORK / ROUTES</div>
             <h2 class="page-title">代理配置</h2>
-            <p class="proxy-page-subtitle">聊天请求按配置顺序轮换所有已启用线路（直连 / SOCKS5 / HTTP / HTTPS / URL 网关）。</p>
+            <p class="page-subtitle">聊天请求按配置顺序轮换所有已启用线路（直连 / SOCKS5 / HTTP / HTTPS / URL 网关）。</p>
         </div>
-        <div class="proxy-header-actions">
-            <button class="btn btn-outline" type="button" onclick="addProxy()">+ 添加代理</button>
-            <button class="btn btn-primary" type="button" onclick="saveProxies()">保存配置</button>
+        <div class="proxy-header-actions"><span class="proxy-save-status" id="proxySaveStatus">配置已保存</span>
+            <button class="btn btn-outline" type="button" onclick="addProxy()"><span data-icon="plus"></span>添加代理</button>
+            <button class="btn btn-primary" type="button" id="proxySaveButton" onclick="saveProxies()">保存配置</button>
         </div>
     </div>
 
     <section class="proxy-stats" aria-label="代理线路概览">
         <article class="proxy-stat"><span>线路总数</span><strong id="proxyTotal">0</strong><small>条可选线路</small></article>
-        <article class="proxy-stat proxy-stat-success"><span>当前可用</span><strong id="proxyEnabled">0</strong><small>条已启用线路</small></article>
+        <article class="proxy-stat proxy-stat-success"><span>已启用线路</span><strong id="proxyEnabled">0</strong><small>保存后参与轮换</small></article>
         <article class="proxy-stat proxy-stat-direct"><span>直连状态</span><strong id="proxyDirectStatus">启用</strong><small id="proxyDirectNote">参与线路轮换</small></article>
     </section>
 
     <section class="proxy-panel">
         <div class="proxy-panel-heading"><div><h3>线路顺序</h3><span>每个聊天请求只消耗一个轮换位置，线路失败时继续尝试其他已启用线路。</span></div><span class="proxy-count" id="proxyCount">0 条线路</span></div>
+        <div class="proxy-onboarding inline-notice" id="proxyEmptyGuide" hidden><span data-icon="route"></span><div><strong>直连已保留，无需额外配置</strong><p>需要经代理或 URL 网关转发时，可添加线路并测试连通性。所有调整在保存后生效。</p></div><button class="btn btn-outline" type="button" onclick="addProxy()">添加代理线路</button></div>
         <div id="proxyRows" class="proxy-rows"></div>
     </section>
 </div>

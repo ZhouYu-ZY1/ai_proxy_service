@@ -1,19 +1,19 @@
-<div class="section-title">使用数据</div>
-<div class="usage-key-filter">
-    <label for="usageKeyFilter">访问 Key<select id="usageKeyFilter"><option value="all">全部 Key</option><option value="general">通用 Key</option></select></label>
-    <p id="usageKeyHint">按 Key 筛选会同时更新用量、稳定性、模型与请求明细。</p>
-</div>
+<div class="page-header-row"><div class="page-header-left"><div class="page-eyebrow">OBSERVABILITY / USAGE</div><h2 class="page-title">使用数据</h2><p class="page-subtitle">从整体用量到单次请求，了解模型调用的消耗与稳定性。</p></div><div class="usage-key-filter"><label for="usageKeyFilter">访问凭证<select id="usageKeyFilter"><option value="all">全部 Key</option><option value="general">通用 Key</option></select></label></div></div>
+<p id="usageKeyHint" class="usage-scope-note">按 Key 筛选会同时更新用量、稳定性、模型与请求明细。</p>
+<div class="inline-notice error" id="usageKeyError" role="alert" hidden>访问 Key 列表加载失败。<button class="btn btn-ghost" onclick="loadUsageKeys()">重试</button></div>
+<div class="inline-notice error" id="usageStatsError" role="alert" hidden>暂时无法获取用量数据。<button class="btn btn-ghost" onclick="loadUsageStats()">重新加载</button></div>
 
 <div class="usage-stats-grid">
-    <article class="usage-stat-card"><div class="usage-stat-icon usage-stat-icon-token">T</div><div class="usage-stat-content"><div class="usage-stat-label">累计 Token 总数</div><div class="usage-stat-value" id="usageTotalTokens">-</div></div></article>
-    <article class="usage-stat-card"><div class="usage-stat-icon usage-stat-icon-count">#</div><div class="usage-stat-content"><div class="usage-stat-label">累计请求量</div><div class="usage-stat-value" id="usageTotalRequests">-</div></div></article>
-    <article class="usage-stat-card"><div class="usage-stat-icon usage-stat-icon-today-requests">今</div><div class="usage-stat-content"><div class="usage-stat-label">今日请求量</div><div class="usage-stat-value" id="usageTodayRequests">-</div></div></article>
-    <article class="usage-stat-card"><div class="usage-stat-icon usage-stat-icon-today-tokens">T</div><div class="usage-stat-content"><div class="usage-stat-label">今日 Token 数</div><div class="usage-stat-value" id="usageTodayTokens">-</div></div></article>
+    <article class="usage-stat-card"><div class="usage-stat-label">累计 Token 总数<span data-icon="chart"></span></div><div class="usage-stat-value" id="usageTotalTokens">-</div><small>当前访问范围的历史累计</small></article>
+    <article class="usage-stat-card"><div class="usage-stat-label">累计请求量<span data-icon="route"></span></div><div class="usage-stat-value" id="usageTotalRequests">-</div><small>当前访问范围的历史累计</small></article>
+    <article class="usage-stat-card"><div class="usage-stat-label">今日请求量<span data-icon="chat"></span></div><div class="usage-stat-value" id="usageTodayRequests">-</div><small>今日的模型调用次数</small></article>
+    <article class="usage-stat-card"><div class="usage-stat-label">今日 Token 数<span data-icon="chart"></span></div><div class="usage-stat-value" id="usageTodayTokens">-</div><small>今日的 Token 消耗</small></article>
 </div>
 <div class="usage-updated" id="usageUpdatedAt">最后更新：-</div>
+<div class="usage-empty-guide inline-notice" id="usageEmptyGuide" hidden><span data-icon="chart"></span><div><strong>准备好接收第一次调用</strong><p>客户端发起请求后，用量与请求分析会自动更新。你可以先检查服务商与路由配置。</p></div><button class="btn btn-outline" data-ui-action="open-providers" type="button">查看配置</button></div>
 
 <section class="stability-section" aria-labelledby="stabilityTitle">
-    <div class="stability-heading"><div><div class="section-title" id="stabilityTitle">请求稳定性</div><p>基于代理服务实际请求记录，按模型与结果查看调用健康度。</p></div></div>
+    <div class="stability-heading"><div><h3 class="section-title" id="stabilityTitle">请求分析</h3><p>以下筛选仅影响请求分析；上方用量总览按访问 Key 统计。</p></div></div>
     <div class="stability-filters">
         <label>时间范围<select id="stabilityRange"><option value="today">今日</option><option value="3">最近 3 天</option><option value="7" selected>最近 7 天</option><option value="15">最近 15 天</option><option value="30">最近 30 天</option><option value="all">全部时间</option></select></label>
         <label>开始日期<input id="stabilityStart" type="date"></label>
@@ -22,6 +22,8 @@
         <label>状态<select id="stabilityStatus"><option value="all">全部请求</option><option value="success">仅成功</option><option value="failed">仅失败</option></select></label>
         <button class="btn btn-outline stability-reset" id="stabilityReset" type="button">重置筛选</button>
     </div>
+    <div class="inline-notice error" id="stabilityLoadError" role="alert" hidden>请求分析加载失败，当前结果不可用。<button class="btn btn-ghost" onclick="loadStability()">重新加载</button></div>
+    <div id="stabilityContent">
     <div class="stability-metrics">
         <article class="stability-metric"><span>筛选请求量</span><strong id="stabilityTotal">-</strong><small>当前筛选条件</small></article>
         <article class="stability-metric"><span>成功率</span><strong id="stabilitySuccessRate">-</strong><small id="stabilitySuccessHint">-</small></article>
@@ -30,8 +32,9 @@
         <article class="stability-metric"><span>失败请求</span><strong id="stabilityFails">-</strong><small class="metric-warning" id="stabilityFailHint">-</small></article>
     </div>
     <div class="stability-dashboard">
-        <article class="stability-panel"><div class="panel-heading"><div><h3>请求趋势</h3><span id="stabilityChartLabel">按小时汇总</span></div><div class="chart-legend"><span><i class="request-dot"></i>请求量</span><span><i class="success-dot"></i>成功率</span></div></div><div class="trend-chart"><svg id="stabilityChart" viewBox="0 0 720 260" preserveAspectRatio="none" role="img" aria-label="请求趋势图"></svg></div></article>
+        <article class="stability-panel"><div class="panel-heading"><div><h3>请求趋势</h3><span id="stabilityChartLabel">按小时汇总</span></div><div class="chart-legend"><span><i class="request-dot"></i>请求量</span><span><i class="success-dot"></i>成功率</span></div></div><div class="trend-chart"><svg id="stabilityChart" viewBox="0 0 720 260" role="img" aria-label="请求量与成功率趋势，左轴为请求量，右轴为成功率"></svg><div id="stabilityChartEmpty" hidden></div></div></article>
         <article class="stability-panel"><div class="panel-heading"><div><h3>模型表现</h3><span>点击模型可快速筛选</span></div></div><div id="stabilityModels"></div><div class="stability-pagination" id="stabilityModelsPagination" hidden><button class="btn btn-outline" id="stabilityModelsPrev" type="button">上一页</button><span id="stabilityModelsPageInfo">第 1 / 1 页</span><button class="btn btn-outline" id="stabilityModelsNext" type="button">下一页</button></div></article>
     </div>
-    <article class="stability-panel error-panel"><div class="panel-heading"><div><h3>请求明细</h3><span id="stabilityErrorCaption">显示最近请求</span></div></div><div class="stability-table-wrap"><table><thead><tr><th>时间</th><th>Key</th><th>模型</th><th>状态码</th><th>首字</th><th>总耗时</th><th>Token（入 / 出 / 总）</th><th>模式（客户端 → 上游）</th><th>请求 ID</th><th>错误摘要</th></tr></thead><tbody id="stabilityErrorRows"></tbody></table></div><div class="stability-pagination"><button class="btn btn-outline" id="stabilityPrev" type="button">上一页</button><span id="stabilityPageInfo">第 1 / 1 页</span><button class="btn btn-outline" id="stabilityNext" type="button">下一页</button></div></article>
+    <article class="stability-panel error-panel"><div class="panel-heading"><div><h3>请求明细</h3><span id="stabilityErrorCaption">显示最近请求</span></div><span class="table-scroll-hint">左右滑动查看更多</span></div><div class="stability-table-wrap" tabindex="0" role="region" aria-label="请求明细，可横向滚动"><table aria-label="请求明细"><thead><tr><th>时间</th><th>Key</th><th>模型</th><th>状态码</th><th>首字</th><th>总耗时</th><th>Token（入 / 出 / 总）</th><th>模式（客户端 → 上游）</th><th>请求 ID</th><th>错误摘要</th></tr></thead><tbody id="stabilityErrorRows"></tbody></table></div><div class="stability-pagination"><button class="btn btn-outline" id="stabilityPrev" type="button">上一页</button><span id="stabilityPageInfo">第 1 / 1 页</span><button class="btn btn-outline" id="stabilityNext" type="button">下一页</button></div></article>
+    </div>
 </section>

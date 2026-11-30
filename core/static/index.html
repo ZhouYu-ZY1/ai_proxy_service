@@ -5,7 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AI Proxy Service - 配置管理</title>
     <script>
-        window.APP_ASSET_VERSION = "20261130-access-key-provider-sort";
+        window.APP_ASSET_VERSION = "20261130-console-refinement";
+        document.documentElement.setAttribute('data-theme', localStorage.getItem('theme') || 'light');
         window.APP_BASE_PATH = (() => {
             const path = window.location.pathname || "";
             const adminIdx = path.lastIndexOf("/admin");
@@ -16,77 +17,69 @@
     </script>
 </head>
 <body>
+    <a class="skip-link" href="#routeView">跳转到主要内容</a>
     <div class="dashboard-shell" id="dashboardShell" style="display:none">
         <aside class="sidebar">
             <div class="sidebar-brand">
                 <div class="sidebar-logo">
-                    <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
-                        <path d="M14 2L26 8.5V19.5L14 26L2 19.5V8.5L14 2Z" stroke="url(#logo-grad)" stroke-width="2" fill="none"/>
-                        <path d="M14 8L20 11.5V18.5L14 22L8 18.5V11.5L14 8Z" fill="url(#logo-grad)" opacity="0.28"/>
-                        <circle cx="14" cy="14" r="3" fill="url(#logo-grad)"/>
-                        <defs>
-                            <linearGradient id="logo-grad" x1="2" y1="2" x2="26" y2="26">
-                                <stop offset="0%" stop-color="#2563eb"/>
-                                <stop offset="100%" stop-color="#38bdf8"/>
-                            </linearGradient>
-                        </defs>
-                    </svg>
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/><path d="M14 6h4v4M6 14v4h4M10 7l7 10"/></svg>
                 </div>
                 <div class="sidebar-brand-text">
                     <h1>AI Proxy</h1>
-                    <span>Control Plane</span>
+                    <span>CONTROL PLANE</span>
                 </div>
             </div>
 
+            <div class="nav-caption">工作空间</div>
             <nav class="sidebar-nav" aria-label="主导航">
                 <button class="tab-item sidebar-nav-item active" data-route="provider" onclick="navigateAdmin('provider')">
-                    <span class="nav-icon">◆</span>
+                    <span class="nav-icon" data-icon="grid"></span>
                     <span>服务商配置</span>
                 </button>
                 <button class="tab-item sidebar-nav-item" data-route="keys" onclick="navigateAdmin('keys')">
-                    <span class="nav-icon">⚿</span>
+                    <span class="nav-icon" data-icon="key"></span>
                     <span>Key 配置</span>
                 </button>
                 <button class="tab-item sidebar-nav-item" data-route="usage" onclick="navigateAdmin('usage')">
-                    <span class="nav-icon">●</span>
+                    <span class="nav-icon" data-icon="chart"></span>
                     <span>使用数据</span>
                 </button>
                 <button class="tab-item sidebar-nav-item" data-route="proxy" onclick="navigateAdmin('proxy')">
-                    <span class="nav-icon">◈</span>
+                    <span class="nav-icon" data-icon="route"></span>
                     <span>代理配置</span>
                 </button>
                 <button class="tab-item sidebar-nav-item" data-route="chat" onclick="navigateAdmin('chat')">
-                    <span class="nav-icon">✦</span>
+                    <span class="nav-icon" data-icon="chat"></span>
                     <span>在线聊天</span>
                 </button>
             </nav>
 
             <div class="sidebar-status-card">
-                <div class="sidebar-status-label">服务状态</div>
-                <div class="sidebar-status-value"><span class="dot"></span>运行中</div>
-                <div class="sidebar-status-meta">消息 / 生图代理已就绪</div>
+                <div class="sidebar-footer-mark" data-icon="route"></div>
+                <div class="sidebar-status-label">一个入口，连接不同模型</div>
+                <div class="sidebar-status-meta">OPENAI · ANTHROPIC<br>IMAGE GENERATION</div>
             </div>
         </aside>
 
         <div class="main-shell">
             <header class="topbar">
                 <div class="topbar-title">
-                    <div class="topbar-eyebrow">AI Proxy Service</div>
+                    <div class="topbar-eyebrow">工作空间</div>
                     <h2>配置管理面板</h2>
                 </div>
                 <div class="topbar-actions">
                     <div class="status">
                         <div class="dot"></div>
-                        <span>服务运行中</span>
+                        <span>管理会话已验证</span>
                     </div>
-                    <button class="theme-toggle" onclick="toggleTheme()">
+                    <button class="theme-toggle" type="button" onclick="toggleTheme()" aria-label="切换深浅外观">
                         <span class="icon" id="themeIcon"></span>
                         <span class="label-text" id="themeLabel"></span>
                     </button>
                 </div>
             </header>
 
-            <main class="container" id="routeView"></main>
+            <main class="container" id="routeView" tabindex="-1"></main>
         </div>
     </div>
 
@@ -94,6 +87,7 @@
     <div class="modal-overlay" id="providerModal" data-static>
         <div class="modal">
             <h2 id="providerModalTitle">添加服务商</h2>
+            <p class="modal-intro">配置上游连接信息，保存后可分配主备路由和模型映射。</p>
             <div class="form-group">
                 <label>名称</label>
                 <input type="text" id="providerName" placeholder="例如：OpenAI">
@@ -156,7 +150,7 @@
             <div class="model-map-card" style="margin-bottom:0;border:1px solid var(--border-color);box-shadow:none;">
                 <div class="model-map-grid">
                     <div class="model-map-group">
-                        <div class="model-map-group-title">⚫ OpenAI 兼容（openai-low/medium/high）</div>
+                        <div class="model-map-group-title">OpenAI 兼容（openai-low/medium/high）</div>
                         <div class="model-map-row">
                             <span class="tier-label">High</span>
                             <div class="model-combo" id="modal-combo-openai-high">
@@ -201,7 +195,7 @@
                         </div>
                     </div>
                     <div class="model-map-group">
-                        <div class="model-map-group-title">🟠 Anthropic 兼容（claude-low/medium/high）</div>
+                        <div class="model-map-group-title">Anthropic 兼容（claude-low/medium/high）</div>
                         <div class="model-map-row">
                             <span class="tier-label">High</span>
                             <div class="model-combo" id="modal-combo-anthropic-high">
@@ -254,10 +248,10 @@
                             <option value="/v1/responses">Response</option>
                         </select>
                     </label>
-                    <button class="btn btn-primary" onclick="saveProviderModelMap()">✓ 保存</button>
-                    <button class="btn btn-outline" onclick="resetProviderModelMap()">↺ 重置为全局默认</button>
-                    <button class="btn btn-outline" id="fetchProviderModelsBtn" onclick="fetchProviderModels()">⬇ 获取服务商模型</button>
-                    <button class="btn btn-outline" onclick="showBatchModelTestModal()">⚡ 批量测试模型</button>
+                    <button class="btn btn-primary" onclick="saveProviderModelMap()">保存映射</button>
+                    <button class="btn btn-outline" onclick="resetProviderModelMap()">重置为全局默认</button>
+                    <button class="btn btn-outline" id="fetchProviderModelsBtn" onclick="fetchProviderModels()">获取服务商模型</button>
+                    <button class="btn btn-outline" onclick="showBatchModelTestModal()">批量测试模型</button>
                 </div>
             </div>
             <div style="font-size:11px;color:var(--text-muted);margin-top:8px;text-align:center;">
@@ -333,22 +327,30 @@
     </div>
 
     <!-- API Key 访问验证 -->
-    <div id="authOverlay" style="position:fixed;inset:0;z-index:9999;background:var(--modal-overlay);display:flex;align-items:center;justify-content:center;">
-        <div class="modal" style="width:360px;max-width:90vw;">
-            <h2 style="margin-bottom:4px;">访问验证</h2>
-            <p style="font-size:13px;color:var(--text-muted);margin-bottom:16px;">请输入 API Key 以访问管理面板</p>
-            <div class="form-group">
-                <input type="password" id="authKeyInput" placeholder="输入 API Key"
-                       onkeydown="if(event.key==='Enter')submitAuthKey()" autofocus>
-            </div>
-            <div id="authError" style="color:#ef4444;font-size:13px;margin-top:6px;display:none;">API Key 错误，请重试</div>
-            <div class="modal-actions" style="margin-top:16px;">
-                <button class="btn btn-primary" style="width:100%" onclick="submitAuthKey()">确认</button>
+    <div id="authOverlay" class="auth-overlay">
+        <div class="auth-layout">
+            <section class="auth-story" aria-label="AI Proxy">
+                <div class="auth-wordmark"><span data-icon="route"></span>AI Proxy</div>
+                <h2>让模型连接，<br>井然有序。</h2>
+                <p>集中管理服务商与访问凭证，按需分配路由，清晰掌握每一次请求。</p>
+                <div class="auth-flow" aria-hidden="true"><span>客户端</span>→<span class="auth-flow-core">统一 API</span>→<span>模型服务</span></div>
+                <div class="auth-footer">OPENAI · ANTHROPIC · IMAGES<br>YOUR MODELS. ONE WORKSPACE.</div>
+            </section>
+            <div class="auth-form-wrap">
+                <form class="auth-form" onsubmit="event.preventDefault(); submitAuthKey()">
+                    <div class="page-eyebrow">AI PROXY / CONSOLE</div>
+                    <h2>进入工作空间</h2>
+                    <p>使用通用 Key 验证身份，管理你的模型连接与代理配置。</p>
+                    <div class="form-group"><label for="authKeyInput">管理凭证</label><input type="password" id="authKeyInput" placeholder="输入通用 API Key" autocomplete="current-password" required aria-describedby="authError" autofocus></div>
+                    <div id="authError" class="auth-error" role="alert" style="display:none"></div>
+                    <button class="btn btn-primary" type="submit" id="authSubmit">进入控制台</button>
+                    <div class="auth-hint">专用 Key 用于客户端调用，不具备管理权限。<br>验证凭证仅保存在当前浏览器中。</div>
+                </form>
             </div>
         </div>
     </div>
 
-    <div class="toast" id="toast"></div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script>
         document.write(`<script src="${window.APP_BASE_PATH}/static/comm/common.js?v=${window.APP_ASSET_VERSION}"><\/script>`);
     </script>

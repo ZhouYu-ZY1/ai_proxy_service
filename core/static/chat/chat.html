@@ -1,9 +1,10 @@
 <div class="chat-workspace">
     <aside class="chat-control-panel">
+        <details class="chat-settings" id="chatSettings" open><summary><span data-icon="grid"></span>模型与参数<span class="chat-settings-chevron">⌄</span></summary>
         <div class="sidebar-section">
-            <div class="section-label">模型 & 鉴权</div>
+            <div class="section-label">连接设置</div>
             <div class="form-group">
-                <label>模型</label>
+                <label for="modelSelect">模型</label>
                 <select id="modelSelect" onchange="onModelChange()">
                     <optgroup label="OpenAI 兼容">
                         <option value="openai-low">openai-low</option>
@@ -21,17 +22,18 @@
                 </select>
             </div>
             <div class="form-group">
-                <label>API Key</label>
-                <input type="password" id="apiKey" value="zhouyu666" placeholder="API Key">
+                <label for="apiKey">访问 Key</label>
+                <input type="password" id="apiKey" placeholder="输入通用或专用 Key" autocomplete="off">
+                <p class="chat-field-hint">默认使用当前登录凭证，也可填入专用 Key 测试独立路由。</p>
             </div>
         </div>
 
         <div class="sidebar-section" id="sectionStream">
             <div class="form-group">
                 <div class="toggle-row">
-                    <span class="toggle-label">流式输出 (Stream)</span>
+                    <span class="toggle-label" id="streamToggleLabel">流式输出</span>
                     <label class="chat-toggle">
-                        <input type="checkbox" id="streamToggle" checked>
+                        <input type="checkbox" id="streamToggle" aria-labelledby="streamToggleLabel" checked>
                         <span class="chat-toggle-track"></span>
                         <span class="chat-toggle-thumb"></span>
                     </label>
@@ -41,41 +43,46 @@
 
         <div class="sidebar-section" id="sectionSystem">
             <div class="form-group">
+                <label for="systemPrompt">系统提示词 <span class="chat-optional">可选</span></label>
                 <textarea id="systemPrompt" placeholder="可选，输入 System Prompt…" rows="4"></textarea>
             </div>
         </div>
 
         <div class="sidebar-section">
-            <button class="btn-clear" onclick="clearChat()">清空对话</button>
+            <p class="chat-field-hint">这里发起的请求会调用真实上游服务，并计入使用数据。</p>
         </div>
+        </details>
     </aside>
 
     <section class="chat-area">
+        <header class="chat-session-header"><div><h2>在线聊天</h2><p>用一次真实请求，验证模型与路由。</p></div><div class="chat-session-actions"><span id="chatModelLabel" class="chat-model-label">openai-high</span><button class="btn btn-ghost" type="button" onclick="clearChat()">清空对话</button></div></header>
         <div class="messages" id="messages">
             <div class="empty-state" id="emptyState">
-                <div class="empty-icon">💬</div>
-                <div class="empty-title">开始一段对话</div>
-                <div class="empty-sub">在左侧选择模型和参数，然后在下方输入消息发送</div>
+                <div class="empty-icon" data-icon="chat"></div>
+                <div class="empty-title">从一次请求开始</div>
+                <div class="empty-sub">选择模型，输入消息，查看真实的响应效果。<br>也可以从下面的示例开始。</div>
+                <div class="chat-suggestions"><button type="button" onclick="setChatPrompt('请简要介绍你的能力。')">介绍一下你的能力<span data-icon="arrow"></span></button><button type="button" onclick="setChatPrompt('用三点说明流式响应的优点。')">试试一个简短问题<span data-icon="arrow"></span></button></div>
             </div>
         </div>
         <div class="img-upload-area" id="imgUploadArea">
             <div class="img-upload-zone" id="imgUploadZone"
                  onclick="document.getElementById('imgFileInput').click()"
                  ondragover="onDragOver(event)" ondragleave="onDragLeave(event)" ondrop="onDrop(event)">
-                <span class="img-upload-hint">📎 点击或拖入参考图进行图生图（最多 16 张）</span>
+                <span class="img-upload-hint">点击或拖入参考图进行图生图（最多 16 张）</span>
             </div>
             <input type="file" id="imgFileInput" accept="image/*" multiple style="display:none" onchange="onFileSelect(event)">
         </div>
         <div class="input-bar">
             <div class="input-wrap">
-                <textarea id="userInput" placeholder="输入消息，Shift+Enter 换行，Enter 发送…" rows="1"
+                <textarea id="userInput" aria-label="消息内容" placeholder="输入消息，Shift+Enter 换行，Enter 发送…" rows="1"
                     onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
             </div>
-            <button class="btn-send" id="sendBtn" onclick="sendMessage()" title="发送">
+            <button class="btn-send" id="sendBtn" onclick="sendMessage()" title="发送消息" aria-label="发送消息">
                 <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
                     <path d="M14 8L2 2L5 8L2 14L14 8Z" fill="white"/>
                 </svg>
             </button>
         </div>
+        <div class="chat-input-hint">Enter 发送<span>Shift + Enter 换行</span></div>
     </section>
 </div>

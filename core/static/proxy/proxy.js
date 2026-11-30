@@ -1,4 +1,5 @@
 let proxyConfig = [];
+let proxySavedSnapshot = "";
 
 function proxyDirectDefault() {
     return {id: "direct", name: "直连", type: "direct", enabled: true};
@@ -30,6 +31,7 @@ function proxyDefault(index) {
 
 function proxyField(index, field, value) {
     proxyConfig[index][field] = value;
+    updateProxyOverview();
     if (field === "type") {
         if (value === "url") {
             if (!proxyConfig[index].username) proxyConfig[index].username = "x-proxy-key";
@@ -59,6 +61,10 @@ function proxyTypeLabel(type) {
 }
 
 function updateProxyOverview() {
+    const status = document.getElementById('proxySaveStatus');
+    if (status) {const dirty = JSON.stringify(proxyConfig) !== proxySavedSnapshot; status.textContent = dirty ? '有未保存的更改' : '配置已保存'; status.classList.toggle('is-dirty', dirty);}
+    const guide = document.getElementById('proxyEmptyGuide');
+    if (guide) guide.hidden = proxyConfig.some(route => route.type !== 'direct');
     const total = proxyConfig.length;
     const enabled = proxyConfig.filter(proxy => proxy.enabled !== false).length;
     const directEnabled = proxyConfig.some(proxy => proxy.type === "direct" && proxy.enabled !== false);
@@ -84,7 +90,7 @@ function renderProxyFields(proxy, index) {
     if (proxy.type === "url") {
         return `
                 <label>类型<select onchange="proxyField(${index}, 'type', this.value)">${proxyTypeOptions(proxy.type)}</select></label>
-                <label class="proxy-field-wide">网关 URL<input value="${proxyEscape(proxy.server)}" placeholder="https://zhouyu.qzz.io/" onchange="proxyField(${index}, 'server', this.value)"></label>
+                <label class="proxy-field-wide">网关 URL<input value="${proxyEscape(proxy.server)}" placeholder="https://gateway.example.com/" onchange="proxyField(${index}, 'server', this.value)"></label>
                 <label>鉴权头名<input value="${proxyEscape(proxy.username || "x-proxy-key")}" placeholder="x-proxy-key" onchange="proxyField(${index}, 'username', this.value)"></label>
                 <label>鉴权密钥<input type="password" value="${proxyEscape(proxy.password)}" placeholder="可选" onchange="proxyField(${index}, 'password', this.value)"></label>
                 <button class="btn btn-outline proxy-test" type="button" onclick="testProxy(${index})">测试连通性</button>
@@ -92,7 +98,7 @@ function renderProxyFields(proxy, index) {
     }
     return `
                 <label>类型<select onchange="proxyField(${index}, 'type', this.value)">${proxyTypeOptions(proxy.type)}</select></label>
-                <label>服务器<input value="${proxyEscape(proxy.server)}" placeholder="47.242.214.85" onchange="proxyField(${index}, 'server', this.value)"></label>
+                <label>服务器<input value="${proxyEscape(proxy.server)}" placeholder="proxy.example.com" onchange="proxyField(${index}, 'server', this.value)"></label>
                 <label>端口<input type="number" min="1" max="65535" value="${proxyEscape(proxy.port)}" onchange="proxyField(${index}, 'port', Number(this.value))"></label>
                 <label>用户名<input value="${proxyEscape(proxy.username)}" placeholder="可选" onchange="proxyField(${index}, 'username', this.value)"></label>
                 <label>密码<input type="password" value="${proxyEscape(proxy.password)}" placeholder="可选" onchange="proxyField(${index}, 'password', this.value)"></label>
@@ -147,6 +153,9 @@ async function saveProxies() {
         showToast("全局至少需要保留一条启用线路", "error");
         return;
     }
+    const button = document.getElementById('proxySaveButton');
+    if (button?.disabled) return;
+    if (button) {button.disabled = true; button.textContent = '正在保存…';}
     try {
         const current = await (await adminFetch(apiUrl("/config"))).json();
         current.proxies = proxyConfig;
@@ -154,9 +163,11 @@ async function saveProxies() {
         if (!response.ok) throw new Error(await response.text());
         const saved = await response.json();
         proxyConfig = normalizeProxyConfig(saved.proxies);
+        proxySavedSnapshot = JSON.stringify(proxyConfig);
         renderProxyPage();
         showToast("代理配置已保存", "success");
     } catch (error) { showToast(`保存代理失败：${error.message}`, "error"); }
+    finally {if (button) {button.disabled = false; button.textContent = "保存配置";}}
 }
 
 async function testProxy(index) {
@@ -178,6 +189,7 @@ async function initProxyPage() {
         if (!response.ok) throw new Error(await response.text());
         const data = await response.json();
         proxyConfig = normalizeProxyConfig(data.proxies);
+        proxySavedSnapshot = JSON.stringify(proxyConfig);
         renderProxyPage();
-    } catch (error) { showToast(`加载代理配置失败：${error.message}`, "error"); }
+    } catch (error) { showToast(`加载代理配置失败：${error.message}`, "error"); throw error; }
 }
