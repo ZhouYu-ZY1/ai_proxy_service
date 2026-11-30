@@ -1,25 +1,34 @@
-android_ai_chat/
-ai_image/
-data/
-.playwright-cli/
-.agents/
-docs/
-output/
-tests/*
-!tests/test_access_keys.py
-!tests/test_access_keys_ui.js
-!tests/test_image_model_discovery.js
-!tests/test_image_model_mapping.py
-!tests/test_usage_number_format.js
-!tests/test_dashboard_ui.js
+# 本地数据、配置与独立项目：保留在本机，不提交到仓库。
+/android_ai_chat/
+/ai_image/
+/data/
+/core/config.py
+.env
+.env.*
+!.env.example
 
+# README 配图可以提交，内部设计稿与运行产物保留在本地。
+/docs/*
+!/docs/images/
+/output/
+/.playwright-cli/
+/.agents/
 
+# 本机备份与调试转储。
+/_360driver_backup/
+/_dmp*.txt
+*.bak
+
+# Python 缓存、虚拟环境与编辑器文件。
 __pycache__/
 *.py[cod]
 .pytest_cache/
 
 .idea/
+.vscode/
 *.log
 
 .venv/
 venv/
+.DS_Store
+Thumbs.db
