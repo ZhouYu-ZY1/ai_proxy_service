@@ -27,12 +27,43 @@ let stabilityPage = 1;
 let stabilityModels = [];
 let stabilityModelsPage = 1;
 const STABILITY_MODELS_PAGE_SIZE = 5;
+let usageStatsLoadId = 0;
+let stabilityLoadId = 0;
+
+function selectedUsageKey() {
+    return stability$("usageKeyFilter")?.value || "all";
+}
+
+async function loadUsageKeys() {
+    try {
+        const response = await adminFetch(apiUrl("/usage/keys"));
+        if (!response.ok) throw new Error(await response.text());
+        const data = await response.json();
+        const select = stability$("usageKeyFilter");
+        const current = select.value;
+        select.replaceChildren(new Option("全部 Key", "all"), ...data.items.map(item => new Option(
+            `${item.name}${item.deleted ? "（已删除）" : !item.enabled && item.id !== "unauthenticated" ? "（已禁用）" : ""}`, item.id,
+        )));
+        select.value = data.items.some(item => item.id === current) ? current : "all";
+    } catch (error) { showToast(`加载 Key 筛选失败：${error.message}`, "error"); }
+}
+
+function updateUsageKeyHint() {
+    const id = selectedUsageKey();
+    stability$("usageKeyHint").textContent = id === "all"
+        ? "按 Key 筛选会同时更新用量、稳定性、模型与请求明细。"
+        : `${id === "general" ? "包含上线前未标记 Key 的历史记录。" : ""}用量按该 Key 的请求审计统计（含失败请求）；下方可继续按日期、模型与状态筛选。`;
+}
 
 async function loadUsageStats() {
+    const loadId = ++usageStatsLoadId;
     try {
-        const resp = await fetch(apiUrl("/usage-stats"));
+        const key = selectedUsageKey();
+        const query = key === "all" ? "" : `?${new URLSearchParams({access_key_id: key, timezone_offset_minutes: String(-new Date().getTimezoneOffset())})}`;
+        const resp = await adminFetch(apiUrl(`/usage-stats${query}`));
         if (!resp.ok) throw new Error(await resp.text());
         const data = await resp.json();
+        if (loadId !== usageStatsLoadId || !stability$("usageTotalTokens")) return;
         stability$("usageTotalTokens").textContent = formatTokenNumber(data.total_tokens);
         stability$("usageTotalRequests").textContent = formatNumber(data.total_requests);
         stability$("usageTodayRequests").textContent = formatNumber(data.today_requests);
@@ -195,7 +226,7 @@ function renderStabilityRequests(requests, pagination) {
     if (!requests.length) {
         const row = body.insertRow();
         const cell = row.insertCell();
-        cell.colSpan = 9;
+        cell.colSpan = 10;
         cell.className = "empty-state";
         cell.textContent = "没有符合条件的请求";
         return;
@@ -204,6 +235,7 @@ function renderStabilityRequests(requests, pagination) {
         const row = body.insertRow();
         const cells = [
             [formatUsageTime(item.created_at), ""],
+            [item.access_key_name || (item.access_key_id && item.access_key_id !== "general" ? item.access_key_id : "通用 Key（历史）"), ""],
             [item.model, ""],
             [String(item.status_code), `status-code s${String(item.status_code)[0]}`],
             [item.first_token_latency_ms == null ? "-" : `${formatNumber(item.first_token_latency_ms)} ms`, ""],
@@ -221,6 +253,7 @@ function renderStabilityRequests(requests, pagination) {
     });
 }
 async function loadStability() {
+    const loadId = ++stabilityLoadId;
     const params = new URLSearchParams({
         start_date: stability$("stabilityStart").value,
         end_date: stability$("stabilityEnd").value,
@@ -229,10 +262,12 @@ async function loadStability() {
         page: String(stabilityPage),
         timezone_offset_minutes: String(-new Date().getTimezoneOffset()),
     });
+    if (selectedUsageKey() !== "all") params.set("access_key_id", selectedUsageKey());
     try {
-        const response = await fetch(apiUrl(`/usage/stability?${params}`));
+        const response = await adminFetch(apiUrl(`/usage/stability?${params}`));
         if (!response.ok) throw new Error(await response.text());
         const data = await response.json();
+        if (loadId !== stabilityLoadId || !stability$("stabilityErrorRows")) return;
         stabilityPage = data.pagination.page;
         syncModelOptions(data.models);
         renderStabilityMetrics(data.summary);
@@ -243,10 +278,20 @@ async function loadStability() {
         showToast(`加载请求稳定性失败：${error.message}`, "error");
     }
 }
-function initUsagePage() {
+async function initUsagePage() {
+    await loadUsageKeys();
+    updateUsageKeyHint();
     const savedRange = readStabilityRange();
     stability$("stabilityRange").value = savedRange;
     setStabilityDates(savedRange);
+    stability$("usageKeyFilter").addEventListener("change", () => {
+        stabilityPage = 1;
+        stabilityModelsPage = 1;
+        stability$("stabilityModel").value = "all";
+        updateUsageKeyHint();
+        loadUsageStats();
+        loadStability();
+    });
     ["stabilityRange", "stabilityStart", "stabilityEnd", "stabilityModel", "stabilityStatus"].forEach(id => stability$(id).addEventListener("change", () => {
         if (id === "stabilityRange") {
             const range = stability$(id).value;
@@ -273,6 +318,8 @@ function initUsagePage() {
         }
     };
     stability$("stabilityReset").onclick = () => {
+        stability$("usageKeyFilter").value = "all";
+        updateUsageKeyHint();
         stability$("stabilityRange").value = "7";
         stability$("stabilityModel").value = "all";
         stability$("stabilityStatus").value = "all";
@@ -280,6 +327,7 @@ function initUsagePage() {
         saveStabilityRange("7");
         stabilityPage = 1;
         stabilityModelsPage = 1;
+        loadUsageStats();
         loadStability();
     };
     return Promise.all([loadUsageStats(), loadStability()]);

@@ -1,4 +1,8 @@
 <div class="section-title">使用数据</div>
+<div class="usage-key-filter">
+    <label for="usageKeyFilter">访问 Key<select id="usageKeyFilter"><option value="all">全部 Key</option><option value="general">通用 Key</option></select></label>
+    <p id="usageKeyHint">按 Key 筛选会同时更新用量、稳定性、模型与请求明细。</p>
+</div>
 
 <div class="usage-stats-grid">
     <article class="usage-stat-card"><div class="usage-stat-icon usage-stat-icon-token">T</div><div class="usage-stat-content"><div class="usage-stat-label">累计 Token 总数</div><div class="usage-stat-value" id="usageTotalTokens">-</div></div></article>
@@ -29,5 +33,5 @@
         <article class="stability-panel"><div class="panel-heading"><div><h3>请求趋势</h3><span id="stabilityChartLabel">按小时汇总</span></div><div class="chart-legend"><span><i class="request-dot"></i>请求量</span><span><i class="success-dot"></i>成功率</span></div></div><div class="trend-chart"><svg id="stabilityChart" viewBox="0 0 720 260" preserveAspectRatio="none" role="img" aria-label="请求趋势图"></svg></div></article>
         <article class="stability-panel"><div class="panel-heading"><div><h3>模型表现</h3><span>点击模型可快速筛选</span></div></div><div id="stabilityModels"></div><div class="stability-pagination" id="stabilityModelsPagination" hidden><button class="btn btn-outline" id="stabilityModelsPrev" type="button">上一页</button><span id="stabilityModelsPageInfo">第 1 / 1 页</span><button class="btn btn-outline" id="stabilityModelsNext" type="button">下一页</button></div></article>
     </div>
-    <article class="stability-panel error-panel"><div class="panel-heading"><div><h3>请求明细</h3><span id="stabilityErrorCaption">显示最近请求</span></div></div><div class="stability-table-wrap"><table><thead><tr><th>时间</th><th>模型</th><th>状态码</th><th>首字</th><th>总耗时</th><th>Token（入 / 出 / 总）</th><th>模式（客户端 → 上游）</th><th>请求 ID</th><th>错误摘要</th></tr></thead><tbody id="stabilityErrorRows"></tbody></table></div><div class="stability-pagination"><button class="btn btn-outline" id="stabilityPrev" type="button">上一页</button><span id="stabilityPageInfo">第 1 / 1 页</span><button class="btn btn-outline" id="stabilityNext" type="button">下一页</button></div></article>
+    <article class="stability-panel error-panel"><div class="panel-heading"><div><h3>请求明细</h3><span id="stabilityErrorCaption">显示最近请求</span></div></div><div class="stability-table-wrap"><table><thead><tr><th>时间</th><th>Key</th><th>模型</th><th>状态码</th><th>首字</th><th>总耗时</th><th>Token（入 / 出 / 总）</th><th>模式（客户端 → 上游）</th><th>请求 ID</th><th>错误摘要</th></tr></thead><tbody id="stabilityErrorRows"></tbody></table></div><div class="stability-pagination"><button class="btn btn-outline" id="stabilityPrev" type="button">上一页</button><span id="stabilityPageInfo">第 1 / 1 页</span><button class="btn btn-outline" id="stabilityNext" type="button">下一页</button></div></article>
 </section>

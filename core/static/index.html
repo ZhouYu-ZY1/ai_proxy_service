@@ -5,14 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AI Proxy Service - 配置管理</title>
     <script>
-        window.APP_ASSET_VERSION = "20261027-usage-chinese-units";
+        window.APP_ASSET_VERSION = "20261130-access-key-provider-sort";
         window.APP_BASE_PATH = (() => {
             const path = window.location.pathname || "";
             const adminIdx = path.lastIndexOf("/admin");
             return adminIdx > 0 ? path.slice(0, adminIdx) : "";
         })();
         document.write(`<link rel="icon" href="${window.APP_BASE_PATH}/static/favicon.ico">`);
-        document.write(`<link rel="stylesheet" href="${window.APP_BASE_PATH}/static/comm/common.css">`);
+        document.write(`<link rel="stylesheet" href="${window.APP_BASE_PATH}/static/comm/common.css?v=${encodeURIComponent(window.APP_ASSET_VERSION)}">`);
     </script>
 </head>
 <body>
@@ -42,6 +42,10 @@
                 <button class="tab-item sidebar-nav-item active" data-route="provider" onclick="navigateAdmin('provider')">
                     <span class="nav-icon">◆</span>
                     <span>服务商配置</span>
+                </button>
+                <button class="tab-item sidebar-nav-item" data-route="keys" onclick="navigateAdmin('keys')">
+                    <span class="nav-icon">⚿</span>
+                    <span>Key 配置</span>
                 </button>
                 <button class="tab-item sidebar-nav-item" data-route="usage" onclick="navigateAdmin('usage')">
                     <span class="nav-icon">●</span>

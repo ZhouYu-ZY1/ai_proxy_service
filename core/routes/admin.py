@@ -1,10 +1,11 @@
+import hmac
 import logging
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 
 import httpx
 import time
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from core.config import ANTHROPIC_MODEL_MAP, OPENAI_MODEL_MAP, PROXY_API_KEY
@@ -20,7 +21,9 @@ from core.config_manager import (
     save_global_model_map,
     set_provider_model_map,
 )
-from core.usage_stats import get_usage_stability, get_usage_stats
+from core.usage_stats import get_usage_keys, get_usage_stability, get_usage_stats
+from core.forward.auth import verify_admin_api
+from core.routes.access_keys import router as access_keys_router
 from core.forward.proxy_manager import (
     DEFAULT_URL_AUTH_HEADER,
     DIRECT_ROUTE_ID,
@@ -37,14 +40,15 @@ logger = logging.getLogger("ai_proxy_service")
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(verify_admin_api)])
+router.include_router(access_keys_router)
 
 
 @router.post("/api/verify-key")
 async def verify_key(request: Request):
     body = await request.json()
     key = body.get("key", "")
-    if key == PROXY_API_KEY:
+    if isinstance(key, str) and key and PROXY_API_KEY and hmac.compare_digest(key.encode(), PROXY_API_KEY.encode()):
         return {"success": True}
     raise HTTPException(status_code=401, detail="Invalid API key")
 
@@ -205,8 +209,15 @@ async def update_config(request: Request):
 
 
 @router.get("/api/usage-stats")
-async def usage_stats():
-    return JSONResponse(content=await get_usage_stats())
+async def usage_stats(access_key_id: str = "all", timezone_offset_minutes: int = 0):
+    if not -840 <= timezone_offset_minutes <= 840:
+        raise HTTPException(status_code=422, detail="timezone_offset_minutes must be between -840 and 840")
+    return JSONResponse(content=await get_usage_stats(access_key_id, timezone_offset_minutes))
+
+
+@router.get("/api/usage/keys")
+async def usage_keys():
+    return {"items": await get_usage_keys()}
 
 
 @router.get("/api/usage/stability")
@@ -217,6 +228,7 @@ async def usage_stability(
     status: str = "all",
     page: int = 1,
     timezone_offset_minutes: int = 0,
+    access_key_id: str = "all",
 ):
     try:
         start = date.fromisoformat(start_date) if start_date else None
@@ -239,7 +251,7 @@ async def usage_stability(
     end_time = datetime.combine(
         end + timedelta(days=1), datetime_time.min, tzinfo=client_timezone,
     ).astimezone(timezone.utc).isoformat()
-    return JSONResponse(content=await get_usage_stability(start_time, end_time, model, status, page))
+    return JSONResponse(content=await get_usage_stability(start_time, end_time, model, status, page, access_key_id=access_key_id))
 
 
 @router.get("/api/model-map")
@@ -503,5 +515,6 @@ async def favicon():
 @router.get("/admin/usage")
 @router.get("/admin/proxy")
 @router.get("/admin/chat")
+@router.get("/admin/keys")
 async def admin_page():
     return FileResponse(str(STATIC_DIR / "index.html"))

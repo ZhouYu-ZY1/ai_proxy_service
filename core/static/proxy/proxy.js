@@ -148,9 +148,9 @@ async function saveProxies() {
         return;
     }
     try {
-        const current = await (await fetch(apiUrl("/config"))).json();
+        const current = await (await adminFetch(apiUrl("/config"))).json();
         current.proxies = proxyConfig;
-        const response = await fetch(apiUrl("/config"), {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(current)});
+        const response = await adminFetch(apiUrl("/config"), {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(current)});
         if (!response.ok) throw new Error(await response.text());
         const saved = await response.json();
         proxyConfig = normalizeProxyConfig(saved.proxies);
@@ -165,7 +165,7 @@ async function testProxy(index) {
     result.className = "proxy-test-result pending";
     result.textContent = "正在测试连接...";
     try {
-        const response = await fetch(apiUrl("/proxies/test"), {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(proxyConfig[index])});
+        const response = await adminFetch(apiUrl("/proxies/test"), {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(proxyConfig[index])});
         const data = await response.json();
         result.className = `proxy-test-result ${data.ok ? "success" : "failure"}`;
         result.textContent = data.ok ? `连接成功 · ${data.latency_ms} ms · HTTP ${data.status_code}` : `连接失败 · ${data.latency_ms} ms · ${data.message}`;
@@ -174,7 +174,7 @@ async function testProxy(index) {
 
 async function initProxyPage() {
     try {
-        const response = await fetch(apiUrl("/config"));
+        const response = await adminFetch(apiUrl("/config"));
         if (!response.ok) throw new Error(await response.text());
         const data = await response.json();
         proxyConfig = normalizeProxyConfig(data.proxies);

@@ -1,21 +1,36 @@
-import logging
+from fastapi import Header, HTTPException, Request
 
-from fastapi import Header, HTTPException
-
+from core.access_keys import authenticate_key
 from core.config import PROXY_API_KEY
-
-logger = logging.getLogger("ai_proxy_service")
 
 
 def verify_openai_auth(authorization: str = Header(default="")):
-    if not authorization.startswith("Bearer ") or authorization[7:] != PROXY_API_KEY:
-        logger.warning("OpenAI 认证失败")
-        raise HTTPException(status_code=401, detail="Authorization invalid")
+    token = authorization[7:] if authorization.startswith("Bearer ") else ""
+    return authenticate_key(token, PROXY_API_KEY)
 
 
 def verify_anthropic_auth(x_api_key: str = Header(default=""), authorization: str = Header(default="")):
     bearer_token = authorization[7:] if authorization.startswith("Bearer ") else ""
-    if x_api_key == PROXY_API_KEY or bearer_token == PROXY_API_KEY:
-        return
-    logger.warning("Anthropic 认证失败")
-    raise HTTPException(status_code=401, detail="x-api-key or Authorization invalid")
+    if PROXY_API_KEY and PROXY_API_KEY in (x_api_key, bearer_token):
+        return None
+    # An explicit x-api-key takes precedence over an Authorization header.
+    return authenticate_key(x_api_key or bearer_token, PROXY_API_KEY)
+
+
+def set_access_key_audit(request: Request, access_key: dict | None) -> None:
+    request.state.audit_access_key_id = access_key["id"] if access_key is not None else "general"
+    request.state.audit_access_key_name = access_key["name"] if access_key is not None else "通用 Key"
+
+
+def verify_general_auth(authorization: str = "", x_api_key: str = "", *, request: Request | None = None):
+    access_key = verify_anthropic_auth(x_api_key, authorization)
+    if request is not None:
+        set_access_key_audit(request, access_key)
+    if access_key is not None:
+        raise HTTPException(status_code=403, detail="此接口仅允许通用 Key 访问")
+
+
+def verify_admin_api(request: Request):
+    path = request.scope["route"].path
+    if path.startswith("/api/") and path != "/api/verify-key":
+        verify_general_auth(request.headers.get("authorization", ""), request.headers.get("x-api-key", ""))

@@ -1,0 +1,47 @@
+<div class="access-keys-page">
+    <div class="page-header-row">
+        <div class="page-header-left">
+            <h2 class="page-title">Key 配置</h2>
+            <p class="access-key-muted">为 Codex、Claude Code、Cursor 等客户端分配专用 Key，使用同一代理地址访问各自的服务商。</p>
+        </div>
+        <button class="btn btn-primary" type="button" onclick="editAccessKey()">+ 新增专用 Key</button>
+    </div>
+    <section class="access-key-general" aria-label="通用 Key">
+        <div><h3>通用 Key <span class="access-key-badge">当前管理凭证</span></h3>
+            <p>使用“服务商配置”页面的现有主备、模型和生图配置，同时拥有管理权限。</p>
+        </div>
+        <code id="accessKeyGeneralMask"></code>
+    </section>
+    <div class="access-key-list-heading"><h3>专用 Key</h3><span id="accessKeyCount" class="access-key-muted"></span></div>
+    <p class="access-key-muted">仅允许消息和模型列表接口；并发、自动切换与非流式策略沿用全局设置。未配置的协议不可访问。</p>
+    <div id="accessKeyList" class="access-key-list" aria-live="polite"></div>
+</div>
+
+<div class="modal-overlay" id="accessKeyEditor">
+    <div class="modal access-key-modal" role="dialog" aria-modal="true" aria-labelledby="accessKeyEditorTitle">
+        <form onsubmit="event.preventDefault(); saveAccessKey()">
+            <h2 id="accessKeyEditorTitle">新增专用 Key</h2>
+            <div class="access-key-editor-fields">
+                <div class="form-group"><label for="accessKeyName">名称</label><input id="accessKeyName" maxlength="80" placeholder="例如：Codex" required></div>
+                <label class="access-key-enabled"><input id="accessKeyEnabled" type="checkbox" checked>启用此 Key</label>
+            </div>
+            <div class="form-group"><label for="accessKeyValue">代理 Key</label>
+                <input id="accessKeyValue" type="password" maxlength="512" autocomplete="new-password" placeholder="留空自动生成安全随机 Key">
+                <small class="access-key-muted" id="accessKeyValueHint">保存后仅显示一次完整 Key，请及时复制。</small>
+            </div>
+            <section class="access-key-protocol"><div class="access-key-protocol-heading"><h3>OpenAI</h3><button class="btn btn-outline" type="button" onclick="addAccessKeySlot('openai')">+ 添加槽位</button></div><div id="accessKeySlotsOpenai"></div></section>
+            <section class="access-key-protocol"><div class="access-key-protocol-heading"><h3>Claude / Anthropic</h3><button class="btn btn-outline" type="button" onclick="addAccessKeySlot('anthropic')">+ 添加槽位</button></div><div id="accessKeySlotsAnthropic"></div></section>
+            <p id="accessKeyFormError" class="access-key-error" role="alert" hidden></p>
+            <div class="modal-actions"><button class="btn btn-outline" type="button" onclick="closeAccessKeyEditor()">取消</button><button id="accessKeySave" class="btn btn-primary" type="submit">保存配置</button></div>
+        </form>
+    </div>
+</div>
+
+<div class="modal-overlay" id="accessKeySecretDialog">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="accessKeySecretTitle">
+        <h2 id="accessKeySecretTitle">请保存专用 Key</h2>
+        <p class="access-key-muted">这是完整 Key 的唯一一次展示。关闭后仅能查看脱敏值，无法找回原值。</p>
+        <pre id="accessKeySecret" class="access-key-secret"></pre>
+        <div class="modal-actions"><button class="btn btn-outline" type="button" onclick="copyAccessKeySecret()">复制 Key</button><button class="btn btn-primary" type="button" onclick="closeAccessKeySecret()">已保存，关闭</button></div>
+    </div>
+</div>

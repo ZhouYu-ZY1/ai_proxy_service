@@ -240,7 +240,7 @@ function getModelProviderRequestData() {
 
 async function loadConfig() {
     try {
-        const resp = await fetch(apiUrl("/config"));
+        const resp = await adminFetch(apiUrl("/config"));
         configData = await resp.json();
         render();
     } catch (e) {
@@ -250,7 +250,7 @@ async function loadConfig() {
 
 async function saveConfig(data) {
     try {
-        const resp = await fetch(apiUrl("/config"), {
+        const resp = await adminFetch(apiUrl("/config"), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(data)
@@ -710,7 +710,7 @@ async function showProviderModelMapModal(providerId) {
     document.getElementById("providerModelMapModal").classList.add("show");
 
     try {
-        const resp = await fetch(apiUrl(`/model-map?provider=${encodeURIComponent(providerId)}`));
+        const resp = await adminFetch(apiUrl(`/model-map?provider=${encodeURIComponent(providerId)}`));
         const data = await resp.json();
         renderModelMapForProvider(data, "modal");
     } catch (e) {
@@ -748,7 +748,7 @@ async function showDraftProviderModelMap() {
         if (draftProviderModelMap) {
             renderModelMapForProvider(draftProviderModelMap, "modal");
         } else {
-            const resp = await fetch(apiUrl("/model-map?scope=global"));
+            const resp = await adminFetch(apiUrl("/model-map?scope=global"));
             if (!resp.ok) throw new Error(await resp.text());
             renderModelMapForProvider(await resp.json(), "modal");
         }
@@ -790,7 +790,7 @@ async function saveProviderModelMap() {
         return;
     }
     try {
-        const resp = await fetch(apiUrl(`/model-map?provider=${encodeURIComponent(editingModelMapProviderId)}`), {
+        const resp = await adminFetch(apiUrl(`/model-map?provider=${encodeURIComponent(editingModelMapProviderId)}`), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(newMap),
@@ -816,7 +816,7 @@ async function resetProviderModelMap() {
     if (!confirm("确定要重置为全局默认映射吗？")) return;
     if (editingModelMapDraft) {
         try {
-            const resp = await fetch(apiUrl("/model-map?scope=global"));
+            const resp = await adminFetch(apiUrl("/model-map?scope=global"));
             if (!resp.ok) throw new Error(await resp.text());
             draftProviderModelMap = null;
             document.getElementById("providerDraftModelMapStatus").textContent = "使用全局默认映射";
@@ -828,7 +828,7 @@ async function resetProviderModelMap() {
         return;
     }
     try {
-        const resp = await fetch(apiUrl(`/model-map/reset?provider=${encodeURIComponent(editingModelMapProviderId)}`), { method: "POST" });
+        const resp = await adminFetch(apiUrl(`/model-map/reset?provider=${encodeURIComponent(editingModelMapProviderId)}`), { method: "POST" });
         if (!resp.ok) throw new Error(await resp.text());
         const data = await resp.json();
         const provider = configData?.providers?.find(p => p.id === editingModelMapProviderId);
@@ -843,7 +843,7 @@ async function resetProviderModelMap() {
 }
 
 async function doFetchProviderModels() {
-    const resp = await fetch(apiUrl("/provider-models/discover"), {
+    const resp = await adminFetch(apiUrl("/provider-models/discover"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(getModelProviderRequestData()),
@@ -902,7 +902,7 @@ function onModelTestEndpointChange() {
 }
 
 async function requestModelTest(type, model) {
-    const resp = await fetch(apiUrl("/provider-models/test"), {
+    const resp = await adminFetch(apiUrl("/provider-models/test"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1181,7 +1181,7 @@ async function fetchImageProviderModels(providerId, refresh = false) {
     updateImageModelControls(providerId);
     state.promise = (async () => {
         try {
-            const resp = await fetch(apiUrl("/provider-models/discover"), {
+            const resp = await adminFetch(apiUrl("/provider-models/discover"), {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ provider: providerId }),
@@ -1602,7 +1602,7 @@ function removeProviderFromActiveConfig(id) {
 
 async function archiveProvider(id) {
     const provider = configData.providers.find(p => p.id === id);
-    if (!provider || !confirm(`确定归档服务商“${provider.name}”？归档后将从所有 Slot 中移除。`)) return;
+    if (!provider || !await confirmProviderKeyImpact(id, `确定归档服务商“${provider.name}”？归档后将从通用配置的所有 Slot 中移除。`)) return;
     provider.archived = true;
     removeProviderFromActiveConfig(id);
     await saveConfig(configData);
@@ -1617,10 +1617,24 @@ async function restoreProvider(id) {
 
 async function deleteArchivedProvider(id) {
     const provider = configData.providers.find(p => p.id === id && p.archived);
-    if (!provider || !confirm(`永久删除服务商“${provider.name}”？其 Key 和模型映射也会被删除，此操作不可恢复。`)) return;
+    if (!provider || !await confirmProviderKeyImpact(id, `永久删除服务商“${provider.name}”？其 Key 和模型映射也会被删除，此操作不可恢复。`)) return;
     removeProviderFromActiveConfig(id);
     configData.providers = configData.providers.filter(p => p.id !== id);
     await saveConfig(configData);
+}
+
+async function confirmProviderKeyImpact(providerId, message) {
+    try {
+        const response = await adminFetch(apiUrl("/access-keys"));
+        if (!response.ok) throw new Error("无法检查专用 Key 引用，请稍后重试");
+        const data = await response.json();
+        const references = data.items.filter(item => [...item.openai, ...item.anthropic].some(slot => slot.provider_id === providerId));
+        const warning = references.length ? `\n\n以下专用 Key 仍引用此服务商：${references.map(item => item.name).join("、")}。操作后这些槽位将失效，请到“Key 配置”重新选择服务商。` : "";
+        return confirm(message + warning);
+    } catch (exc) {
+        showToast(exc.message, "error");
+        return false;
+    }
 }
 
 function showAddKeyModal(providerId) {

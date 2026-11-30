@@ -6,7 +6,7 @@ from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import JSONResponse
 
 from core.forward import IMAGE_BACKUP_DIR
-from core.forward.auth import verify_openai_auth
+from core.forward.auth import verify_general_auth
 
 logger = logging.getLogger("ai_proxy_service")
 
@@ -15,7 +15,7 @@ router = APIRouter()
 
 @router.get("/v1/images/task/{task_id}")
 async def get_image_by_task_id(task_id: str, authorization: str = Header(default="")):
-    verify_openai_auth(authorization)
+    verify_general_auth(authorization)
 
     if not IMAGE_BACKUP_DIR.exists():
         raise HTTPException(status_code=404, detail="Backup directory not found")

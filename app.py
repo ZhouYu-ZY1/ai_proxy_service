@@ -68,6 +68,13 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
+def _audit_access_key(request) -> dict:
+    return {
+        "access_key_id": getattr(request.state, "audit_access_key_id", ""),
+        "access_key_name": getattr(request.state, "audit_access_key_name", ""),
+    }
+
+
 @app.middleware("http")
 async def audit_proxy_request(request, call_next):
     """Record actual proxy outcomes without retaining request content."""
@@ -78,6 +85,8 @@ async def audit_proxy_request(request, call_next):
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
     request.state.audit_request_id = request_id
     request.state.audit_model = "unknown"
+    request.state.audit_access_key_id = "unauthenticated"
+    request.state.audit_access_key_name = "未认证请求"
     started = time.perf_counter()
     request.state.audit_started_at = started
     request.state.audit_first_token_latency_ms = None
@@ -94,6 +103,7 @@ async def audit_proxy_request(request, call_next):
             request_id=request_id, model=getattr(request.state, "audit_model", "unknown"),
             status_code=exc.status_code, total_latency_ms=round((time.perf_counter() - started) * 1000),
             error_summary=f"Proxy response status {exc.status_code}",
+            **_audit_access_key(request),
         )
         raise
     except Exception:
@@ -101,6 +111,7 @@ async def audit_proxy_request(request, call_next):
             request_id=request_id, model=getattr(request.state, "audit_model", "unknown"),
             status_code=502, total_latency_ms=round((time.perf_counter() - started) * 1000),
             error_summary="Request processing error",
+            **_audit_access_key(request),
         )
         raise
 
@@ -129,6 +140,7 @@ async def audit_proxy_request(request, call_next):
                 client_stream=getattr(request.state, "audit_client_stream", None),
                 upstream_stream=getattr(request.state, "audit_upstream_stream", None),
                 error_summary=error_summary,
+                **_audit_access_key(request),
             )
 
     response.body_iterator = audited_body()

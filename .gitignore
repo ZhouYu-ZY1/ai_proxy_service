@@ -5,7 +5,12 @@ data/
 .agents/
 docs/
 output/
-tests/
+tests/*
+!tests/test_access_keys.py
+!tests/test_access_keys_ui.js
+!tests/test_image_model_discovery.js
+!tests/test_image_model_mapping.py
+!tests/test_usage_number_format.js
 
 
 __pycache__/

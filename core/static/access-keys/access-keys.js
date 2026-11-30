@@ -1,0 +1,178 @@
+let accessKeyItems = [];
+let accessKeyProviders = [];
+let accessKeyDraft = null;
+let accessKeyEditingId = null;
+
+function accessKeyEscape(value) {
+    return String(value ?? "").replace(/[&<>"']/g, ch => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[ch]));
+}
+
+function accessKeyProviderSortLevel(provider) {
+    const level = Number(provider.sort_level);
+    return Number.isFinite(level) ? Math.trunc(level) : 0;
+}
+
+async function accessKeyRequest(path, options = {}) {
+    const response = await adminFetch(apiUrl(path), options);
+    const data = await response.json();
+    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Key 配置请求失败，请检查填写内容");
+    return data;
+}
+
+function accessKeyProtocolSummary(slots) {
+    if (!slots.length) return '<span class="access-key-muted">未配置 · 不可访问</span>';
+    return slots.map((slot, index) => {
+        const provider = accessKeyProviders.find(item => item.id === slot.provider_id);
+        const invalid = !provider || provider.archived;
+        return `<div class="access-key-summary ${invalid ? "access-key-error" : ""}"><span>${index ? "备用" : "主要"}</span><strong>${accessKeyEscape(provider?.name || slot.provider_id)}${invalid ? "（已失效）" : ""}</strong><small>${slot.model_mode === "fixed" ? `固定模型：${accessKeyEscape(slot.model)}` : "使用服务商模型"}</small></div>`;
+    }).join("");
+}
+
+function renderAccessKeys() {
+    document.getElementById("accessKeyCount").textContent = `共 ${accessKeyItems.length} 个`;
+    document.getElementById("accessKeyList").innerHTML = accessKeyItems.length ? accessKeyItems.map((item, index) => `
+        <article class="access-key-card">
+            <div class="access-key-card-heading"><div><h3>${accessKeyEscape(item.name)} <span class="access-key-badge ${item.enabled ? "is-enabled" : ""}">${item.enabled ? "已启用" : "已禁用"}</span></h3><code>${accessKeyEscape(item.masked_key)}</code></div>
+                <div class="access-key-actions"><button class="btn btn-outline" type="button" onclick="editAccessKey(${index})">编辑</button><button class="btn btn-ghost" type="button" onclick="toggleAccessKey(${index})">${item.enabled ? "禁用" : "启用"}</button><button class="btn btn-ghost access-key-error" type="button" onclick="removeAccessKey(${index})">删除</button></div></div>
+            <div class="access-key-protocols"><div><h4>OpenAI</h4>${accessKeyProtocolSummary(item.openai)}</div><div><h4>Claude / Anthropic</h4>${accessKeyProtocolSummary(item.anthropic)}</div></div>
+            ${item.invalid_providers.length ? '<p class="access-key-error">部分服务商已删除或归档，请重新选择；该 Key 不会回退到通用配置。</p>' : ""}
+        </article>`).join("") : '<div class="access-key-empty">尚未创建专用 Key。点击“新增专用 Key”为客户端配置独立服务商。</div>';
+}
+
+async function initAccessKeysPage() {
+    const [config, result] = await Promise.all([accessKeyRequest("/config"), accessKeyRequest("/access-keys")]);
+    accessKeyProviders = config.providers || [];
+    accessKeyItems = result.items;
+    const key = localStorage.getItem("proxy_api_key") || "";
+    document.getElementById("accessKeyGeneralMask").textContent = key.length >= 8 ? `****${key.slice(-4)}` : "********";
+    renderAccessKeys();
+}
+
+function editAccessKey(index) {
+    const item = accessKeyItems[index];
+    accessKeyEditingId = item?.id || null;
+    accessKeyDraft = JSON.parse(JSON.stringify(item || {name: "", enabled: true, openai: [], anthropic: []}));
+    document.getElementById("accessKeyEditorTitle").textContent = item ? "编辑专用 Key" : "新增专用 Key";
+    document.getElementById("accessKeyName").value = accessKeyDraft.name;
+    document.getElementById("accessKeyEnabled").checked = accessKeyDraft.enabled;
+    const keyInput = document.getElementById("accessKeyValue");
+    keyInput.value = "";
+    keyInput.placeholder = item ? "留空保留原 Key；填写新值将立即替换原 Key" : "留空自动生成安全随机 Key";
+    document.getElementById("accessKeyValueHint").textContent = item ? "修改名称、服务商或启用状态时无需重新填写 Key。" : "保存后仅显示一次完整 Key，请及时复制。";
+    document.getElementById("accessKeyFormError").hidden = true;
+    renderAccessKeySlots("openai");
+    renderAccessKeySlots("anthropic");
+    document.getElementById("accessKeyEditor").classList.add("show");
+    document.getElementById("accessKeyName").focus();
+}
+
+function renderAccessKeySlots(protocol) {
+    const target = document.getElementById(protocol === "openai" ? "accessKeySlotsOpenai" : "accessKeySlotsAnthropic");
+    const slots = accessKeyDraft[protocol];
+    target.innerHTML = slots.length ? slots.map((slot, index) => {
+        const providers = accessKeyProviders.filter(item => !item.archived).sort((a, b) =>
+            Number(b.id === slot.provider_id) - Number(a.id === slot.provider_id)
+            || accessKeyProviderSortLevel(b) - accessKeyProviderSortLevel(a));
+        const missing = slot.provider_id && !providers.some(item => item.id === slot.provider_id);
+        const options = providers.map(item => `<option value="${accessKeyEscape(item.id)}" ${slot.provider_id === item.id ? "selected" : ""}>${accessKeyEscape(item.name)}</option>`).join("");
+        return `<div class="access-key-slot"><div class="access-key-slot-heading"><strong>${index ? "备用服务商" : "主要服务商"}</strong><button class="btn btn-ghost" type="button" onclick="removeAccessKeySlot('${protocol}', ${index})">移除</button></div>
+            <div class="access-key-slot-fields">
+                <label>服务商<select aria-label="${protocol} ${index ? "备用" : "主要"}服务商" required onchange="setAccessKeySlot('${protocol}', ${index}, 'provider_id', this.value)"><option value="">请选择服务商</option>${missing ? `<option value="${accessKeyEscape(slot.provider_id)}" selected>已失效：${accessKeyEscape(slot.provider_id)}</option>` : ""}${options}</select></label>
+                <label>模型模式<select onchange="setAccessKeySlot('${protocol}', ${index}, 'model_mode', this.value)"><option value="provider" ${slot.model_mode === "provider" ? "selected" : ""}>使用服务商模型</option><option value="fixed" ${slot.model_mode === "fixed" ? "selected" : ""}>固定使用一个模型</option></select></label>
+                ${slot.model_mode === "fixed" ? `<label class="access-key-model">目标模型<input value="${accessKeyEscape(slot.model)}" maxlength="200" required placeholder="输入上游模型名称" oninput="setAccessKeySlot('${protocol}', ${index}, 'model', this.value)"></label>` : '<p class="access-key-muted access-key-model">跟随该服务商的模型映射及默认回退规则，服务商调整后自动生效。</p>'}
+                <label>重试次数<input type="number" min="1" max="10" required value="${slot.retry_attempts}" onchange="setAccessKeySlot('${protocol}', ${index}, 'retry_attempts', Number(this.value))"></label>
+                <label>超时（秒）<input type="number" min="1" max="3600" required value="${slot.timeout_seconds}" onchange="setAccessKeySlot('${protocol}', ${index}, 'timeout_seconds', Number(this.value))"></label>
+            </div></div>`;
+    }).join("") : '<p class="access-key-muted access-key-unconfigured">未配置此协议，使用该 Key 访问将返回 403。</p>';
+}
+
+function setAccessKeySlot(protocol, index, field, value) {
+    accessKeyDraft[protocol][index][field] = value;
+    if (field === "model_mode" || field === "provider_id") renderAccessKeySlots(protocol);
+}
+
+function addAccessKeySlot(protocol) {
+    if (accessKeyDraft[protocol].length >= 2) return showToast("每个协议最多配置两个主备槽位", "error");
+    accessKeyDraft[protocol].push({provider_id: "", model_mode: "provider", model: "", retry_attempts: 3, timeout_seconds: 300});
+    renderAccessKeySlots(protocol);
+}
+
+function removeAccessKeySlot(protocol, index) {
+    accessKeyDraft[protocol].splice(index, 1);
+    renderAccessKeySlots(protocol);
+}
+
+function closeAccessKeyEditor() {
+    document.getElementById("accessKeyEditor").classList.remove("show");
+    document.getElementById("accessKeyValue").value = "";
+    accessKeyDraft = null;
+}
+
+async function saveAccessKey() {
+    const button = document.getElementById("accessKeySave");
+    if (button.disabled) return;
+    button.disabled = true;
+    const error = document.getElementById("accessKeyFormError");
+    error.hidden = true;
+    try {
+        const payload = {
+            name: document.getElementById("accessKeyName").value.trim(),
+            enabled: document.getElementById("accessKeyEnabled").checked,
+            key: document.getElementById("accessKeyValue").value.trim(),
+            openai: accessKeyDraft.openai, anthropic: accessKeyDraft.anthropic,
+        };
+        const result = await accessKeyRequest(`/access-keys${accessKeyEditingId ? `/${encodeURIComponent(accessKeyEditingId)}` : ""}`, {
+            method: accessKeyEditingId ? "PUT" : "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload),
+        });
+        closeAccessKeyEditor();
+        const {key, ...item} = result;
+        const index = accessKeyItems.findIndex(entry => entry.id === item.id);
+        if (index < 0) accessKeyItems.push(item); else accessKeyItems[index] = item;
+        renderAccessKeys();
+        if (key) {
+            document.getElementById("accessKeySecret").textContent = key;
+            document.getElementById("accessKeySecretDialog").classList.add("show");
+        }
+        showToast("Key 配置已保存");
+    } catch (exc) {
+        error.textContent = exc.message;
+        error.hidden = false;
+    } finally {
+        button.disabled = false;
+    }
+}
+
+async function toggleAccessKey(index) {
+    const item = accessKeyItems[index];
+    try {
+        accessKeyItems[index] = await accessKeyRequest(`/access-keys/${encodeURIComponent(item.id)}`, {
+            method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({enabled: !item.enabled}),
+        });
+        renderAccessKeys();
+        showToast(item.enabled ? "Key 已禁用，后续请求立即失效" : "Key 已启用");
+    } catch (exc) { showToast(exc.message, "error"); }
+}
+
+async function removeAccessKey(index) {
+    const item = accessKeyItems[index];
+    if (!confirm(`确定删除专用 Key“${item.name}”？删除后该 Key 立即失效。`)) return;
+    try {
+        await accessKeyRequest(`/access-keys/${encodeURIComponent(item.id)}`, {method: "DELETE"});
+        accessKeyItems = accessKeyItems.filter(entry => entry.id !== item.id);
+        renderAccessKeys();
+        showToast("Key 已删除");
+    } catch (exc) { showToast(exc.message, "error"); }
+}
+
+async function copyAccessKeySecret() {
+    const value = document.getElementById("accessKeySecret").textContent;
+    try {
+        await navigator.clipboard.writeText(value);
+        showToast("Key 已复制");
+    } catch (exc) { showToast("浏览器未开放剪贴板，请选中 Key 手动复制", "error"); }
+}
+
+function closeAccessKeySecret() {
+    document.getElementById("accessKeySecret").textContent = "";
+    document.getElementById("accessKeySecretDialog").classList.remove("show");
+}

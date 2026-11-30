@@ -20,7 +20,7 @@ DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 DATABASE_PATH = DATA_DIR / "ai_proxy.db"
 CONFIG_JSON_PATH = DATA_DIR / "config_data.json"
 USAGE_JSON_PATH = DATA_DIR / "usage_stats.json"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _LOCK = threading.RLock()
 
@@ -66,6 +66,17 @@ def _create_schema(connection: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS app_settings (
             key TEXT PRIMARY KEY,
             value_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS access_keys (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            key_hash TEXT NOT NULL UNIQUE,
+            masked_key TEXT NOT NULL,
+            openai_json TEXT NOT NULL DEFAULT '[]',
+            anthropic_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS providers (
             id TEXT PRIMARY KEY,
@@ -146,9 +157,12 @@ def _create_schema(connection: sqlite3.Connection) -> None:
         ("total_tokens", "INTEGER"),
         ("client_stream", "INTEGER"),
         ("upstream_stream", "INTEGER"),
+        ("access_key_id", "TEXT NOT NULL DEFAULT ''"),
+        ("access_key_name", "TEXT NOT NULL DEFAULT ''"),
     ):
         if column_name not in audit_columns:
             connection.execute(f"ALTER TABLE request_audit ADD COLUMN {column_name} {column_type}")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_request_audit_key_created_at ON request_audit(access_key_id, created_at)")
 
 
 def initialize_storage() -> None:
@@ -159,6 +173,12 @@ def initialize_storage() -> None:
             "SELECT value FROM schema_metadata WHERE key = 'legacy_json_migrated'"
         ).fetchone()
         if migrated:
+            version = connection.execute("SELECT value FROM schema_metadata WHERE key = 'schema_version'").fetchone()
+            if version is None or version["value"] != str(SCHEMA_VERSION):
+                connection.execute(
+                    "INSERT OR REPLACE INTO schema_metadata(key, value) VALUES ('schema_version', ?)",
+                    (str(SCHEMA_VERSION),),
+                )
             return
 
         config_data = _read_json(CONFIG_JSON_PATH, {})
@@ -221,6 +241,57 @@ def save_config(data: dict) -> None:
         except Exception:
             connection.execute("ROLLBACK")
             raise
+
+
+def _access_key_row(row: sqlite3.Row) -> dict:
+    item = dict(row)
+    item["enabled"] = bool(item["enabled"])
+    for protocol in ("openai", "anthropic"):
+        item[protocol] = _json_load(item.pop(f"{protocol}_json"), [])
+    return item
+
+
+def load_access_keys() -> list[dict]:
+    initialize_storage()
+    with _LOCK, _connection() as connection:
+        return [_access_key_row(row) for row in connection.execute(
+            "SELECT * FROM access_keys ORDER BY created_at, id"
+        )]
+
+
+def find_access_key(*, key_id: str | None = None, key_hash: str | None = None) -> dict | None:
+    initialize_storage()
+    column, value = ("id", key_id) if key_id is not None else ("key_hash", key_hash)
+    with _LOCK, _connection() as connection:
+        row = connection.execute(f"SELECT * FROM access_keys WHERE {column} = ?", (value,)).fetchone()
+        return _access_key_row(row) if row else None
+
+
+def save_access_key(item: dict, *, create: bool = False) -> bool:
+    initialize_storage()
+    values = (
+        item["name"], int(item["enabled"]), item["key_hash"], item["masked_key"],
+        _json_dump(item["openai"]), _json_dump(item["anthropic"]), item["updated_at"],
+    )
+    with _LOCK, _connection() as connection:
+        if create:
+            connection.execute(
+                """INSERT INTO access_keys(name, enabled, key_hash, masked_key, openai_json,
+                   anthropic_json, updated_at, id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (*values, item["id"], item["created_at"]),
+            )
+            return True
+        cursor = connection.execute(
+            """UPDATE access_keys SET name=?, enabled=?, key_hash=?, masked_key=?, openai_json=?,
+               anthropic_json=?, updated_at=? WHERE id=?""", (*values, item["id"]),
+        )
+        return cursor.rowcount == 1
+
+
+def delete_access_key(key_id: str) -> bool:
+    initialize_storage()
+    with _LOCK, _connection() as connection:
+        return connection.execute("DELETE FROM access_keys WHERE id = ?", (key_id,)).rowcount == 1
 
 
 def _load_config(connection: sqlite3.Connection) -> dict:
@@ -420,9 +491,59 @@ def record_usage(tokens: int, usage_date: str) -> None:
             raise
 
 
-def load_usage_stats(today: str) -> dict:
+def _usage_key_filter(access_key_id: str) -> tuple[str, list]:
+    if not access_key_id or access_key_id == "all":
+        return "", []
+    if access_key_id == "general":
+        return "(access_key_id = ? OR access_key_id = '')", ["general"]
+    return "access_key_id = ?", [access_key_id]
+
+
+def load_usage_key_options() -> list[dict]:
     initialize_storage()
     with _LOCK, _connection() as connection:
+        items = {row["id"]: {"id": row["id"], "name": row["name"], "enabled": bool(row["enabled"]), "deleted": False}
+                 for row in connection.execute("SELECT id, name, enabled FROM access_keys ORDER BY created_at, id")}
+        for row in connection.execute(
+            """SELECT access_key_id, access_key_name FROM request_audit WHERE id IN (
+               SELECT MAX(id) FROM request_audit WHERE access_key_id NOT IN ('', 'general', 'unauthenticated')
+               GROUP BY access_key_id) ORDER BY id"""
+        ):
+            items.setdefault(row["access_key_id"], {
+                "id": row["access_key_id"], "name": row["access_key_name"] or "历史专用 Key",
+                "enabled": False, "deleted": True,
+            })
+        has_unauthenticated = connection.execute(
+            "SELECT 1 FROM request_audit WHERE access_key_id = 'unauthenticated' LIMIT 1"
+        ).fetchone()
+    options = [{"id": "general", "name": "通用 Key", "enabled": True, "deleted": False}, *items.values()]
+    if has_unauthenticated:
+        options.append({"id": "unauthenticated", "name": "未认证请求", "enabled": False, "deleted": False})
+    return options
+
+
+def load_usage_stats(today: str, access_key_id: str = "all", timezone_offset_minutes: int = 0) -> dict:
+    initialize_storage()
+    with _LOCK, _connection() as connection:
+        key_where, params = _usage_key_filter(access_key_id)
+        if key_where:
+            rows = connection.execute(
+                "SELECT substr(datetime(created_at, ?), 1, 10) AS usage_date, COUNT(*) AS requests, "
+                "COALESCE(SUM(COALESCE(total_tokens, token_count)), 0) AS tokens, "
+                "MIN(created_at) AS first_at, MAX(created_at) AS last_at FROM request_audit WHERE "
+                + key_where + " GROUP BY usage_date ORDER BY usage_date",
+                [f"{int(timezone_offset_minutes):+d} minutes", *params],
+            ).fetchall()
+            daily = {row["usage_date"]: {"requests": row["requests"], "tokens": row["tokens"]} for row in rows}
+            today_stats = daily.get(today, {"requests": 0, "tokens": 0})
+            now = _utc_now_iso()
+            return {
+                "started_at": min((row["first_at"] for row in rows), default=now),
+                "updated_at": max((row["last_at"] for row in rows), default=now),
+                "total_requests": sum(row["requests"] for row in rows),
+                "total_tokens": sum(row["tokens"] for row in rows), "daily": daily,
+                "today_requests": today_stats["requests"], "today_tokens": today_stats["tokens"],
+            }
         summary = connection.execute("SELECT * FROM usage_summary WHERE singleton = 1").fetchone()
         if summary is None:
             now = _utc_now_iso()
@@ -447,6 +568,7 @@ def record_request_audit(
     input_tokens: int | None = None, output_tokens: int | None = None,
     total_tokens: int | None = None, client_stream: bool | None = None,
     upstream_stream: bool | None = None,
+    access_key_id: str = "", access_key_name: str = "",
 ) -> None:
     """Persist one proxy request outcome without storing request content."""
     initialize_storage()
@@ -457,8 +579,8 @@ def record_request_audit(
                 created_at, request_id, model, status_code, latency_ms,
                 first_token_latency_ms, total_latency_ms, token_count,
                 input_tokens, output_tokens, total_tokens, client_stream, upstream_stream,
-                error_summary
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                error_summary, access_key_id, access_key_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 _utc_now_iso(), str(request_id or ""), str(model or "unknown")[:200],
                 int(status_code or 502), max(int(total_latency_ms or 0), 0),
@@ -471,6 +593,7 @@ def record_request_audit(
                 int(client_stream) if client_stream is not None else None,
                 int(upstream_stream) if upstream_stream is not None else None,
                 safe_summary,
+                str(access_key_id or "")[:100], str(access_key_name or "")[:80],
             ),
         )
 
@@ -483,11 +606,15 @@ def _request_audit_row(row: sqlite3.Row) -> dict:
     return item
 
 
-def load_usage_stability(start_time: str | None, end_time: str | None, model: str = "all", status: str = "all", page: int = 1, page_size: int = 10) -> dict:
+def load_usage_stability(start_time: str | None, end_time: str | None, model: str = "all", status: str = "all", page: int = 1, page_size: int = 10, access_key_id: str = "all") -> dict:
     """Return filtered request-health aggregates for the admin dashboard."""
     initialize_storage()
     where: list[str] = []
     params: list[Any] = []
+    key_where, key_params = _usage_key_filter(access_key_id)
+    if key_where:
+        where.append(key_where)
+        params.extend(key_params)
     if start_time:
         where.append("created_at >= ?")
         params.append(start_time)
@@ -531,7 +658,7 @@ def load_usage_stability(start_time: str | None, end_time: str | None, model: st
         page = min(page, page_count)
         request_rows = connection.execute(
             "SELECT created_at, request_id, model, status_code, first_token_latency_ms, total_latency_ms, "
-            "input_tokens, output_tokens, total_tokens, client_stream, upstream_stream, error_summary "
+            "input_tokens, output_tokens, total_tokens, client_stream, upstream_stream, error_summary, access_key_id, access_key_name "
             "FROM request_audit" + clause + " "
             "ORDER BY id DESC LIMIT ? OFFSET ?",
             [*params, page_size, (page - 1) * page_size],

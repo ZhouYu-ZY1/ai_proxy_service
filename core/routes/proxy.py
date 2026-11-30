@@ -23,6 +23,8 @@ from core.forward import (
 from core.model import prepare_anthropic_body, prepare_openai_body
 from core.forward.proxy_manager import ProxyRoute, proxy_manager
 from core.token_counter import count_input_tokens
+from core.access_keys import models_for_access_key, resolve_provider_configs
+from core.forward.auth import set_access_key_audit, verify_general_auth
 
 logger = logging.getLogger("ai_proxy_service")
 
@@ -104,25 +106,35 @@ def _set_audit_request_metadata(request: Request, body: dict, input_tokens: int)
     request.state.audit_input_tokens = max(int(input_tokens or 0), 0)
 
 
+def _request_provider_configs(request: Request, access_key: dict | None, protocol: str) -> list[dict]:
+    if access_key is not None:
+        request.state.audit_access_key_id = access_key["id"]
+        request.state.audit_access_key_name = access_key["name"]
+        return resolve_provider_configs(access_key, protocol)
+    return get_active_anthropic_provider_configs() if protocol == "anthropic" else get_active_openai_provider_configs()
+
+
 @router.get("/health")
 async def health():
     return {"status": "ok"}
 
 
 @router.get("/v1/models")
-async def list_models():
-    return {"object": "list", "data": MODEL_LIST}
+async def list_models(authorization: str = Header(default=""), x_api_key: str = Header(default="")):
+    access_key = verify_anthropic_auth(x_api_key, authorization)
+    return {"object": "list", "data": MODEL_LIST if access_key is None else models_for_access_key(access_key)}
 
 
 @router.post("/v1/chat/completions")
 async def chat_completions(request: Request, authorization: str = Header(default="")):
-    verify_openai_auth(authorization)
+    access_key = verify_openai_auth(authorization)
+    set_access_key_audit(request, access_key)
     body = await request.json()
     request.state.audit_model = str(body.get("model") or "unknown")
     api_type = "openai"
     input_tokens = count_input_tokens(body, api_type)
     _set_audit_request_metadata(request, body, input_tokens)
-    msg_configs = get_active_openai_provider_configs()
+    msg_configs = _request_provider_configs(request, access_key, api_type)
     if msg_configs:
         msg_configs = msg_configs[:2]
         try:
@@ -163,13 +175,14 @@ async def chat_completions(request: Request, authorization: str = Header(default
 
 @router.post("/v1/responses")
 async def responses(request: Request, authorization: str = Header(default="")):
-    verify_openai_auth(authorization)
+    access_key = verify_openai_auth(authorization)
+    set_access_key_audit(request, access_key)
     body = await request.json()
     request.state.audit_model = str(body.get("model") or "unknown")
     api_type = "openai"
     input_tokens = count_input_tokens(body, api_type)
     _set_audit_request_metadata(request, body, input_tokens)
-    msg_configs = get_active_openai_provider_configs()
+    msg_configs = _request_provider_configs(request, access_key, api_type)
     if msg_configs:
         msg_configs = msg_configs[:2]
         try:
@@ -210,13 +223,14 @@ async def responses(request: Request, authorization: str = Header(default="")):
 
 @router.post("/v1/messages")
 async def messages(request: Request, x_api_key: str = Header(default=""), authorization: str = Header(default="")):
-    verify_anthropic_auth(x_api_key, authorization)
+    access_key = verify_anthropic_auth(x_api_key, authorization)
+    set_access_key_audit(request, access_key)
     body = await request.json()
     request.state.audit_model = str(body.get("model") or "unknown")
     api_type = "anthropic"
     input_tokens = count_input_tokens(body, api_type)
     _set_audit_request_metadata(request, body, input_tokens)
-    msg_configs = get_active_anthropic_provider_configs()
+    msg_configs = _request_provider_configs(request, access_key, api_type)
     if msg_configs:
         msg_configs = msg_configs[:2]
         try:
@@ -259,7 +273,7 @@ async def messages(request: Request, x_api_key: str = Header(default=""), author
 
 @router.post("/v1/images/generations")
 async def image_generations(request: Request, authorization: str = Header(default="")):
-    verify_openai_auth(authorization)
+    verify_general_auth(authorization, request=request)
     body = await request.json()
     task_id = body.get("task_id")
     logger.info("收到图像生成请求，任务ID %s", task_id)
@@ -269,7 +283,7 @@ async def image_generations(request: Request, authorization: str = Header(defaul
 
 @router.post("/v1/images/edits")
 async def image_edits(request: Request, authorization: str = Header(default="")):
-    verify_openai_auth(authorization)
+    verify_general_auth(authorization, request=request)
     logger.info("收到图像编辑请求")
     return await forward_image_form(request, "/v1/images/edits",
                                     getter=get_active_image_base_url_and_key)

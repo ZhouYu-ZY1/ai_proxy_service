@@ -10,13 +10,27 @@ function apiUrl(path) {
     return `${getAppBasePath()}/api${cleanPath}`;
 }
 
+async function adminFetch(url, options = {}) {
+    const headers = new Headers(options.headers || {});
+    const key = localStorage.getItem("proxy_api_key");
+    if (key) headers.set("Authorization", `Bearer ${key}`);
+    const response = await fetch(url, {...options, headers});
+    if (response.status === 401 || response.status === 403) {
+        const overlay = document.getElementById("authOverlay");
+        const shell = document.getElementById("dashboardShell");
+        if (overlay) overlay.style.display = "flex";
+        if (shell) shell.style.display = "none";
+    }
+    return response;
+}
+
 function proxyUrl(path) {
     const cleanPath = path.startsWith("/") ? path : `/${path}`;
     return `${getAppBasePath()}${cleanPath}`;
 }
 
 function staticAssetUrl(path) {
-    const version = window.APP_ASSET_VERSION || "20261027-usage-chinese-units";
+    const version = window.APP_ASSET_VERSION || "20261130-access-key-provider-sort";
     return `${proxyUrl(path)}?v=${encodeURIComponent(version)}`;
 }
 
@@ -59,6 +73,7 @@ function initTheme() {
 initTheme();
 const ADMIN_ROUTES = {
     provider: { path: "/admin", title: "服务商配置", fragment: staticAssetUrl("/static/provider/provider.html"), style: staticAssetUrl("/static/provider/provider.css"), script: staticAssetUrl("/static/provider/provider.js"), init: "initProviderPage" },
+    keys: { path: "/admin/keys", title: "Key 配置", fragment: staticAssetUrl("/static/access-keys/access-keys.html"), style: staticAssetUrl("/static/access-keys/access-keys.css"), script: staticAssetUrl("/static/access-keys/access-keys.js"), init: "initAccessKeysPage" },
     usage: { path: "/admin/usage", title: "使用数据", fragment: staticAssetUrl("/static/usage/usage.html"), style: staticAssetUrl("/static/usage/usage.css"), script: staticAssetUrl("/static/usage/usage.js"), init: "initUsagePage" },
     proxy: { path: "/admin/proxy", title: "代理配置", fragment: staticAssetUrl("/static/proxy/proxy.html"), style: staticAssetUrl("/static/proxy/proxy.css"), script: staticAssetUrl("/static/proxy/proxy.js"), init: "initProxyPage" },
     chat: { path: "/admin/chat", title: "在线聊天", fragment: staticAssetUrl("/static/chat/chat.html"), style: staticAssetUrl("/static/chat/chat.css"), script: staticAssetUrl("/static/chat/chat.js"), init: "initChatPage" },
@@ -71,6 +86,7 @@ function appPath(path) {
 
 function getCurrentRouteName() {
     const path = window.location.pathname.replace(/\/$/, "");
+    if (path.endsWith("/admin/keys")) return "keys";
     if (path.endsWith("/admin/usage")) return "usage";
     if (path.endsWith("/admin/proxy")) return "proxy";
     if (path.endsWith("/admin/chat")) return "chat";
