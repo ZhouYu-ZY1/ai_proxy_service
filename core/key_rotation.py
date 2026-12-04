@@ -14,8 +14,8 @@ class ProviderKeyRotation:
                   for entry in provider.get("keys", []))
         return tuple(value for value in values if isinstance(value, str) and value.strip())
 
-    def select(self, request, provider: dict | None, fallback: str) -> str:
-        if not provider or request is None:
+    def select(self, request, provider: dict | None, fallback: str, *, pinned: bool = False) -> str:
+        if pinned or not provider or request is None:
             return fallback
         provider_id = provider["id"]
         with self._lock:

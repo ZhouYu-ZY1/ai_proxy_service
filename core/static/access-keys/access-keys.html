@@ -36,7 +36,7 @@
     <div class="modal access-key-modal" role="dialog" aria-modal="true" aria-labelledby="accessKeyEditorTitle">
         <form onsubmit="event.preventDefault(); saveAccessKey()">
             <h2 id="accessKeyEditorTitle">新增专用 Key</h2>
-            <p class="modal-intro">为客户端指定协议与主备服务商，上游凭证轮换沿用服务商自身的配置。</p>
+            <p class="modal-intro">为客户端指定协议、主备服务商与模型。可指定上游 Key；未指定时沿用服务商自身的 Key 策略。</p>
             <div class="access-key-editor-fields">
                 <div class="form-group"><label for="accessKeyName">名称</label><input id="accessKeyName" maxlength="80" placeholder="例如：Codex" required></div>
                 <label class="access-key-enabled"><input id="accessKeyEnabled" type="checkbox" checked>启用此 Key</label>

@@ -538,39 +538,46 @@ def load_usage_stats(today: str, access_key_id: str = "all", timezone_offset_min
     initialize_storage()
     with _LOCK, _connection() as connection:
         key_where, params = _usage_key_filter(access_key_id)
+        clause = " WHERE " + key_where if key_where else ""
+        rows = connection.execute(
+            "SELECT substr(datetime(created_at, ?), 1, 10) AS usage_date, COUNT(*) AS requests, "
+            "COALESCE(SUM(COALESCE(total_tokens, token_count)), 0) AS tokens, "
+            "MIN(created_at) AS first_at, MAX(created_at) AS last_at FROM request_audit"
+            + clause + " GROUP BY usage_date ORDER BY usage_date",
+            [f"{int(timezone_offset_minutes):+d} minutes", *params],
+        ).fetchall()
+        daily = {row["usage_date"]: {"requests": row["requests"], "tokens": row["tokens"]} for row in rows}
+        today_stats = daily.get(today, {"requests": 0, "tokens": 0})
+        now = _utc_now_iso()
+        stats = {
+            "started_at": min((row["first_at"] for row in rows), default=now),
+            "updated_at": max((row["last_at"] for row in rows), default=now),
+            "total_requests": sum(row["requests"] for row in rows),
+            "total_tokens": sum(row["tokens"] for row in rows), "daily": daily,
+            "today_requests": today_stats["requests"], "today_tokens": today_stats["tokens"],
+        }
         if key_where:
-            rows = connection.execute(
-                "SELECT substr(datetime(created_at, ?), 1, 10) AS usage_date, COUNT(*) AS requests, "
-                "COALESCE(SUM(COALESCE(total_tokens, token_count)), 0) AS tokens, "
-                "MIN(created_at) AS first_at, MAX(created_at) AS last_at FROM request_audit WHERE "
-                + key_where + " GROUP BY usage_date ORDER BY usage_date",
-                [f"{int(timezone_offset_minutes):+d} minutes", *params],
-            ).fetchall()
-            daily = {row["usage_date"]: {"requests": row["requests"], "tokens": row["tokens"]} for row in rows}
-            today_stats = daily.get(today, {"requests": 0, "tokens": 0})
-            now = _utc_now_iso()
-            return {
-                "started_at": min((row["first_at"] for row in rows), default=now),
-                "updated_at": max((row["last_at"] for row in rows), default=now),
-                "total_requests": sum(row["requests"] for row in rows),
-                "total_tokens": sum(row["tokens"] for row in rows), "daily": daily,
-                "today_requests": today_stats["requests"], "today_tokens": today_stats["tokens"],
-            }
+            return stats
         summary = connection.execute("SELECT * FROM usage_summary WHERE singleton = 1").fetchone()
         if summary is None:
-            now = _utc_now_iso()
-            return {"started_at": now, "updated_at": now, "total_requests": 0, "total_tokens": 0, "daily": {}, "today_requests": 0, "today_tokens": 0}
+            return stats
+        # Preserve cumulative history from before request auditing was introduced.
+        # Current daily buckets and today's usage share the per-Key audit source.
         daily_rows = connection.execute("SELECT * FROM usage_daily ORDER BY usage_date").fetchall()
-        daily = {
+        historical_daily = {
             row["usage_date"]: {"requests": row["request_count"], "tokens": row["token_count"]}
             for row in daily_rows
         }
-        today_stats = daily.get(today, {"requests": 0, "tokens": 0})
-        return {
-            "started_at": summary["started_at"], "updated_at": summary["updated_at"],
+        historical_daily.update(daily)
+        if today in historical_daily:
+            historical_daily[today] = today_stats
+        stats.update({
+            "started_at": min(summary["started_at"], stats["started_at"]),
+            "updated_at": max(summary["updated_at"], stats["updated_at"]) if rows else summary["updated_at"],
             "total_requests": summary["total_requests"], "total_tokens": summary["total_tokens"],
-            "daily": daily, "today_requests": today_stats["requests"], "today_tokens": today_stats["tokens"],
-        }
+            "daily": historical_daily,
+        })
+        return stats
 
 
 def record_request_audit(

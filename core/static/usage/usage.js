@@ -61,8 +61,9 @@ async function loadUsageStats() {
     if (stability$("usageStatsError")) stability$("usageStatsError").hidden = true;
     try {
         const key = selectedUsageKey();
-        const query = key === "all" ? "" : `?${new URLSearchParams({access_key_id: key, timezone_offset_minutes: String(-new Date().getTimezoneOffset())})}`;
-        const resp = await adminFetch(apiUrl(`/usage-stats${query}`));
+        const params = new URLSearchParams({timezone_offset_minutes: String(-new Date().getTimezoneOffset())});
+        if (key !== "all") params.set("access_key_id", key);
+        const resp = await adminFetch(apiUrl(`/usage-stats?${params}`));
         if (!resp.ok) throw new Error(await resp.text());
         const data = await resp.json();
         if (loadId !== usageStatsLoadId || !stability$("usageTotalTokens")) return;

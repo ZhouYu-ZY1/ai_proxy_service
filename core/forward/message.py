@@ -113,7 +113,9 @@ async def _message_single_normal(
 ) -> NormalResult:
     route = route or getattr(request.state, "proxy_route", None)
     base_url = config["base_url"]
-    api_key = provider_key_rotation.select(request, config.get("provider"), config["api_key"])
+    api_key = provider_key_rotation.select(
+        request, config.get("provider"), config["api_key"], pinned=config.get("key_pinned", False),
+    )
     target_url = _build_target_url(base_url, path, route)
     headers = _build_forward_headers(request, api_key, route=route)
     retry_attempts = config.get("retry_attempts", RETRY_ATTEMPTS)
@@ -243,7 +245,9 @@ async def _message_single_stream_open(
     payload = _with_stream_usage(payload, path)
     route = route or getattr(request.state, "proxy_route", None)
     base_url = config["base_url"]
-    api_key = provider_key_rotation.select(request, config.get("provider"), config["api_key"])
+    api_key = provider_key_rotation.select(
+        request, config.get("provider"), config["api_key"], pinned=config.get("key_pinned", False),
+    )
     target_url = _build_target_url(base_url, path, route)
     headers = _build_forward_headers(request, api_key, is_stream=True, route=route)
     retry_attempts = config.get("retry_attempts", RETRY_ATTEMPTS)

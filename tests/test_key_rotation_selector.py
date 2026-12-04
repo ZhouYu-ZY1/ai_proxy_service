@@ -29,6 +29,14 @@ class ProviderKeyRotationTests(unittest.TestCase):
             provider = {"id": "one", "keys": ["a", "b"], **settings}
             self.assertEqual([self.select(provider) for _ in range(4)], ["manual"] * 4)
 
+    def test_pinned_key_bypasses_request_cache_and_does_not_advance_rotation(self):
+        current = request()
+        self.assertEqual(self.rotation.select(current, self.provider, 'manual'), 'a')
+        self.assertEqual(self.rotation.select(current, self.provider, 'c', pinned=True), 'c')
+        self.assertEqual(self.rotation.select(current, self.provider, 'b', pinned=True), 'b')
+        self.assertEqual(self.rotation.select(current, self.provider, 'manual'), 'a')
+        self.assertEqual(self.select(), 'b')
+
     def test_only_one_key_does_not_need_valid_selected_index(self):
         self.provider["keys"] = [{"key": "only"}]
         self.assertEqual([self.select(fallback="") for _ in range(4)], ["only"] * 4)

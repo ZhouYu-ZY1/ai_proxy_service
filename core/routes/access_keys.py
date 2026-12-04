@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from core import storage
-from core.access_keys import public_access_key, read_access_key_secret, write_access_key
+from core.access_keys import provider_key_options, public_access_key, read_access_key_secret, write_access_key
 from core.config_manager import load_config_data
 from core.forward import auth
 
@@ -12,7 +12,10 @@ router = APIRouter()
 @router.get("/api/access-keys")
 async def list_access_keys():
     data = load_config_data()
-    return {"items": [public_access_key(item, data) for item in storage.load_access_keys()]}
+    return {
+        "items": [public_access_key(item, data) for item in storage.load_access_keys()],
+        "provider_keys": {provider["id"]: provider_key_options(provider) for provider in data.get("providers", [])},
+    }
 
 
 @router.post("/api/access-keys", status_code=201)

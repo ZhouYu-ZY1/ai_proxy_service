@@ -8,6 +8,7 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
+from core.access_keys import find_provider_key
 from core.config import ANTHROPIC_MODEL_MAP, OPENAI_MODEL_MAP, PROXY_API_KEY
 from core.config_manager import (
     get_active_provider,
@@ -315,6 +316,7 @@ def _provider_active_key(provider_data: dict) -> str:
 def _provider_credentials(
     *,
     provider_id: str = "",
+    provider_key_id: str = "",
     base_url: str = "",
     api_key: str = "",
 ) -> tuple[str, str, str]:
@@ -323,7 +325,12 @@ def _provider_credentials(
         if not provider_data:
             raise HTTPException(status_code=404, detail=f"Provider '{provider_id}' not found")
         base_url = str(provider_data.get("base_url") or "")
-        api_key = _provider_active_key(provider_data)
+        if provider_key_id:
+            api_key = find_provider_key(provider_data, provider_key_id)
+            if not api_key:
+                raise HTTPException(status_code=400, detail="指定的服务商 Key 已失效，请重新选择")
+        else:
+            api_key = _provider_active_key(provider_data)
         provider_label = provider_id
     else:
         base_url = str(base_url or "")
@@ -377,8 +384,8 @@ async def _fetch_provider_models(base_url: str, api_key: str, provider_label: st
 
 
 @router.get("/api/provider-models")
-async def get_provider_models(provider: str):
-    base_url, api_key, provider_label = _provider_credentials(provider_id=provider)
+async def get_provider_models(provider: str, provider_key_id: str = ""):
+    base_url, api_key, provider_label = _provider_credentials(provider_id=provider, provider_key_id=provider_key_id)
     return JSONResponse(content=await _fetch_provider_models(base_url, api_key, provider_label))
 
 

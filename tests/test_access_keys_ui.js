@@ -10,6 +10,7 @@ const context = vm.createContext({
     document: {documentElement: {setAttribute() {}}, getElementById() {return null;}, addEventListener() {}},
     localStorage: {getItem(name) {return name === 'proxy_api_key' ? 'general-key' : null;}},
     Headers,
+    URLSearchParams,
     fetch: async (url, options) => {requests.push({url, options}); return {ok: true, status: 200};},
 });
 vm.runInContext(fs.readFileSync(path.join(root, 'comm/common.js'), 'utf8'), context);
@@ -71,6 +72,49 @@ vm.runInContext(fs.readFileSync(path.join(root, 'comm/common.js'), 'utf8'), cont
         ['archived', 'high', 'tie-a', 'tie-b', 'invalid', 'unset', 'selected-low'],
         'An existing archived selection must remain visible as an invalid reference');
     assert.match(slotElements.get('accessKeySlotsAnthropic').innerHTML, /已失效：archived/);
+    vm.runInContext(`
+        accessKeyProviders = [{id: 'models-a', name: '模型 A', model_map: {openai: {high: 'mapped-a'}}, key_options: [
+            {id: 'key-a', label: '<key A>', masked_key: '****abcd'},
+            {id: 'key-b', label: 'key B', masked_key: '****efgh'},
+        ]}, {id: 'models-b', name: '模型 B', key_options: []}];
+        accessKeyDraft = {openai: [{provider_id: 'models-a', model_mode: 'fixed', model: 'custom-existing', provider_key_id: 'key-b'}], anthropic: []};
+        renderAccessKeySlots('openai');
+    `, context);
+    let modelHtml = slotElements.get('accessKeySlotsOpenai').innerHTML;
+    assert.match(modelHtml, /mapped-a/);
+    assert.match(modelHtml, /自定义输入/);
+    assert.match(modelHtml, /custom-existing/);
+    assert.match(modelHtml, /跟随服务商/);
+    assert.match(modelHtml, /&lt;key A&gt;/);
+    assert.match(modelHtml, /value="key-b" selected/);
+    const modelRequests = [];
+    context.adminFetch = async url => {
+        modelRequests.push(url);
+        return {ok: true, json: async () => ({openai_models: ['fetched-a', '<unsafe-model>'], anthropic_models: ['claude-a']})};
+    };
+    await vm.runInContext("loadAccessKeyModels('openai', 0)", context);
+    assert.equal(new URL(modelRequests[0], 'http://test').searchParams.get('provider'), 'models-a');
+    assert.equal(new URL(modelRequests[0], 'http://test').searchParams.get('provider_key_id'), 'key-b');
+    modelHtml = slotElements.get('accessKeySlotsOpenai').innerHTML;
+    assert.match(modelHtml, /fetched-a/);
+    assert.match(modelHtml, /&lt;unsafe-model&gt;/);
+    assert.doesNotMatch(modelHtml, /claude-a/);
+    assert.match(modelHtml, /custom-existing/);
+    vm.runInContext("setAccessKeyModel('openai', 0, 'fetched-a')", context);
+    assert.equal(vm.runInContext('accessKeyDraft.openai[0].model', context), 'fetched-a');
+    vm.runInContext("setAccessKeyModel('openai', 0, '__custom__')", context);
+    assert.match(slotElements.get('accessKeySlotsOpenai').innerHTML, /自定义模型/);
+    vm.runInContext("setAccessKeySlot('openai', 0, 'model', 'typed-model')", context);
+    context.adminFetch = async () => ({ok: false, json: async () => ({detail: '模型列表暂不可用'})});
+    await vm.runInContext("loadAccessKeyModels('openai', 0, true)", context);
+    modelHtml = slotElements.get('accessKeySlotsOpenai').innerHTML;
+    assert.match(modelHtml, /模型列表暂不可用/);
+    assert.match(modelHtml, /typed-model/);
+    vm.runInContext("setAccessKeySlot('openai', 0, 'provider_id', 'models-b')", context);
+    assert.equal(vm.runInContext('accessKeyDraft.openai[0].provider_key_id || ""', context), '');
+    assert.doesNotMatch(slotElements.get('accessKeySlotsOpenai').innerHTML, /mapped-a|fetched-a/);
+    vm.runInContext("accessKeyDraft.openai[0].provider_key_id = 'deleted-key'; renderAccessKeySlots('openai')", context);
+    assert.match(slotElements.get('accessKeySlotsOpenai').innerHTML, /已失效/);
     assert.match(fs.readFileSync(path.join(root, 'index.html'), 'utf8'), /data-route="keys"/);
     for (const file of ['provider/provider.js', 'proxy/proxy.js', 'usage/usage.js']) {
         assert.doesNotMatch(fs.readFileSync(path.join(root, file), 'utf8'), /\bfetch\(apiUrl\(/,

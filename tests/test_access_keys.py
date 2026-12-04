@@ -13,6 +13,7 @@ import httpx
 from fastapi import FastAPI
 
 from core import storage
+from core.access_keys import hash_key
 from core.forward.proxy_manager import proxy_manager
 from core.key_rotation import provider_key_rotation
 from core.routes import admin, images, proxy
@@ -60,7 +61,9 @@ class AccessKeyTests(unittest.IsolatedAsyncioTestCase):
             headers={'Authorization': 'Bearer general-test-key'}, trust_env=False,
         ))
         self.outbound = []
+        self.outbound_keys = []
         self.fail_hosts = set()
+        self.fail_keys = set()
         upstream = await self.enterAsyncContext(httpx.AsyncClient(
             transport=httpx.MockTransport(self.upstream_response), trust_env=False,
         ))
@@ -69,7 +72,8 @@ class AccessKeyTests(unittest.IsolatedAsyncioTestCase):
 
     def upstream_response(self, request):
         self.outbound.append((request.url.host, request.url.path, json.loads(request.content)))
-        if request.url.host in self.fail_hosts:
+        self.outbound_keys.append(request.headers.get('authorization'))
+        if request.url.host in self.fail_hosts or request.headers.get('authorization') in self.fail_keys:
             return httpx.Response(503, json={'error': {'message': 'Synthetic failure'}})
         if json.loads(request.content).get('stream'):
             if request.url.path == '/v1/messages':
@@ -197,6 +201,120 @@ class AccessKeyTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.delete(f"/api/access-keys/{created['id']}")
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual((await self.send('client-codex')).status_code, 401)
+
+    async def test_provider_key_choices_are_masked_and_stable(self):
+        provider = self.config['providers'][1]
+        provider['keys'] = [{'key': 'upstream-first', 'remark': '<first>'}, 'upstream-second', '', {'key': ' '}]
+        storage.save_config(self.config)
+        response = await self.client.get('/api/access-keys')
+        self.assertEqual(response.status_code, 200, response.text)
+        choices = response.json()['provider_keys']['b']
+        self.assertEqual([item['id'] for item in choices], [hash_key('upstream-first'), hash_key('upstream-second')])
+        self.assertEqual(choices[0]['label'], '<first>')
+        self.assertNotIn('upstream-', response.text)
+        provider['keys'].reverse()
+        storage.save_config(self.config)
+        choices_after = (await self.client.get('/api/access-keys')).json()['provider_keys']['b']
+        self.assertCountEqual([item['id'] for item in choices_after], [item['id'] for item in choices])
+
+    async def test_pinned_provider_keys_override_rotation_for_all_message_paths(self):
+        for provider in self.config['providers'][1:]:
+            provider['keys'] = [f"{provider['id']}-first", f"{provider['id']}-pinned"]
+            provider['key_rotation_enabled'] = True
+        storage.save_config(self.config)
+        created = await self.create_key(
+            openai=[{'provider_id': 'b', 'model_mode': 'fixed', 'model': 'fixed-openai', 'provider_key_id': hash_key('b-pinned')}],
+            anthropic=[{'provider_id': 'c', 'model_mode': 'fixed', 'model': 'fixed-claude', 'provider_key_id': hash_key('c-pinned')}],
+        )
+        self.assertEqual(created['openai'][0]['provider_key_id'], hash_key('b-pinned'))
+        for path, expected_key, expected_model in [
+            ('/v1/chat/completions', 'b-pinned', 'fixed-openai'),
+            ('/v1/responses', 'b-pinned', 'fixed-openai'),
+            ('/v1/messages', 'c-pinned', 'fixed-claude'),
+        ]:
+            for stream in (False, True):
+                for _ in range(2):
+                    self.outbound_keys.clear()
+                    response = await self.send('client-codex', path, stream=stream, input='hello')
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(set(self.outbound_keys), {f'Bearer {expected_key}'})
+                    self.assertEqual(self.outbound[-1][2]['model'], expected_model)
+
+    async def test_unpinned_slots_keep_provider_selected_key_and_rotation(self):
+        provider = self.config['providers'][1]
+        provider.update(keys=['b-first', 'b-second'], active_message_key_index=1)
+        storage.save_config(self.config)
+        await self.create_key()
+        await self.send('client-codex')
+        self.assertEqual(self.outbound_keys[-1], 'Bearer b-second')
+        provider['key_rotation_enabled'] = True
+        storage.save_config(self.config)
+        self.outbound_keys.clear()
+        for _ in range(3):
+            self.assertEqual((await self.send('client-codex')).status_code, 200)
+        self.assertEqual(self.outbound_keys, ['Bearer b-first', 'Bearer b-second', 'Bearer b-first'])
+
+    async def test_pin_survives_reorder_and_missing_pin_cannot_use_another_key(self):
+        provider = self.config['providers'][1]
+        provider.update(keys=['b-first', 'b-pinned'], key_rotation_enabled=True)
+        storage.save_config(self.config)
+        created = await self.create_key(openai=[{'provider_id': 'b', 'provider_key_id': hash_key('b-pinned')}])
+        provider['keys'].reverse()
+        storage.save_config(self.config)
+        self.assertEqual((await self.send('client-codex')).status_code, 200)
+        self.assertEqual(self.outbound_keys[-1], 'Bearer b-pinned')
+        provider['keys'].remove('b-pinned')
+        storage.save_config(self.config)
+        self.outbound.clear()
+        self.assertEqual((await self.send('client-codex')).status_code, 503)
+        self.assertEqual(self.outbound, [])
+        item = (await self.client.get('/api/access-keys')).json()['items'][0]
+        self.assertEqual(item['invalid_provider_keys'], ['b'])
+        response = await self.client.put(f"/api/access-keys/{created['id']}", json={'name': 'still editable'})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['openai'][0]['provider_key_id'], hash_key('b-pinned'))
+        response = await self.client.put(f"/api/access-keys/{created['id']}", json={'openai': [{'provider_id': 'b', 'provider_key_id': ''}]})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual((await self.send('client-codex')).status_code, 200)
+
+    async def test_pinned_retries_and_same_provider_backup_keep_separate_keys(self):
+        provider = self.config['providers'][1]
+        provider.update(keys=['b-primary', 'b-backup'], key_rotation_enabled=True)
+        storage.save_config(self.config)
+        await self.create_key(openai=[
+            {'provider_id': 'b', 'provider_key_id': hash_key('b-primary'), 'retry_attempts': 2},
+            {'provider_id': 'b', 'provider_key_id': hash_key('b-backup'), 'retry_attempts': 1},
+        ])
+        self.fail_keys.add('Bearer b-primary')
+        for stream in (False, True):
+            self.outbound_keys.clear()
+            response = await self.send('client-codex', stream=stream)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertGreaterEqual(self.outbound_keys.count('Bearer b-primary'), 2)
+            self.assertEqual(self.outbound_keys[-1], 'Bearer b-backup')
+
+    async def test_invalid_provider_key_binding_is_rejected(self):
+        for value in (True, 0, [], {}, 'missing', hash_key('upstream-c')):
+            response = await self.client.post('/api/access-keys', json={
+                'name': 'invalid binding', 'openai': [{'provider_id': 'b', 'provider_key_id': value}],
+            })
+            self.assertEqual(response.status_code, 422, response.text)
+
+    async def test_model_discovery_uses_the_explicit_provider_key(self):
+        provider = self.config['providers'][1]
+        provider['keys'].append({'key': 'b-pinned'})
+        storage.save_config(self.config)
+        with patch('core.routes.admin._fetch_provider_models', new_callable=AsyncMock,
+                   return_value={'openai_models': ['custom-model'], 'anthropic_models': []}) as fetch:
+            response = await self.client.get('/api/provider-models', params={
+                'provider': 'b', 'provider_key_id': hash_key('b-pinned'),
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            fetch.assert_awaited_once_with('https://b.invalid', 'b-pinned', 'b')
+            fetch.reset_mock()
+            response = await self.client.get('/api/provider-models', params={'provider': 'b', 'provider_key_id': hash_key('deleted')})
+            self.assertEqual(response.status_code, 400, response.text)
+            fetch.assert_not_awaited()
 
     async def test_protocol_and_image_permissions_do_not_fall_back(self):
         await self.create_key(anthropic=[])

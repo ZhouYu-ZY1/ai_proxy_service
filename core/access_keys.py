@@ -22,6 +22,30 @@ def hash_key(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
+def find_provider_key(provider: dict | None, key_id: str) -> str | None:
+    """Resolve a stable reference without relying on the provider's key order."""
+    for entry in (provider or {}).get("keys", []):
+        value = entry.get("key") if isinstance(entry, dict) else entry
+        if isinstance(value, str) and value.strip() and hash_key(value) == key_id:
+            return value
+    return None
+
+
+def provider_key_options(provider: dict) -> list[dict]:
+    options = {}
+    for index, entry in enumerate(provider.get("keys", [])):
+        value = entry.get("key") if isinstance(entry, dict) else entry
+        if not isinstance(value, str) or not value.strip():
+            continue
+        key_id = hash_key(value)
+        options.setdefault(key_id, {
+            "id": key_id,
+            "label": str(entry.get("remark") or f"Key {index + 1}") if isinstance(entry, dict) else f"Key {index + 1}",
+            "masked_key": f"****{value[-4:]}" if len(value) >= 8 else "********",
+        })
+    return list(options.values())
+
+
 def authenticate_key(key: str, general_key: str) -> dict | None:
     if not key:
         raise HTTPException(status_code=401, detail="Authorization invalid")
@@ -54,6 +78,16 @@ def _validate_slots(raw, protocol: str, data: dict, existing: list) -> list[dict
         if mode == "fixed" and not model.strip():
             raise HTTPException(status_code=422, detail="固定模型模式必须填写目标模型")
         slot = {"provider_id": provider_id, "model_mode": mode, "model": model.strip() if mode == "fixed" else ""}
+        provider_key_id = item.get("provider_key_id")
+        if provider_key_id is not None and (not isinstance(provider_key_id, str) or len(provider_key_id) > 64):
+            raise HTTPException(status_code=422, detail="服务商 Key 配置无效")
+        if provider_key_id:
+            if not find_provider_key(provider, provider_key_id) and not any(
+                old.get("provider_id") == provider_id and old.get("provider_key_id") == provider_key_id
+                for old in existing
+            ):
+                raise HTTPException(status_code=422, detail="请选择该服务商的有效 Key")
+            slot["provider_key_id"] = provider_key_id
         for field, default, maximum in (("retry_attempts", 3, 10), ("timeout_seconds", REQUEST_TIMEOUT, 3600)):
             value = item.get(field, default)
             if type(value) is not int or not 1 <= value <= maximum:
@@ -73,6 +107,12 @@ def public_access_key(item: dict, data: dict | None = None) -> dict:
     result["invalid_providers"] = list(dict.fromkeys(
         slot["provider_id"] for protocol in PROTOCOLS for slot in item[protocol]
         if not get_provider_by_id(slot["provider_id"], data)
+    ))
+    result["invalid_provider_keys"] = list(dict.fromkeys(
+        slot["provider_id"] for protocol in PROTOCOLS for slot in item[protocol]
+        if slot.get("provider_key_id") and not find_provider_key(
+            get_provider_by_id(slot["provider_id"], data), slot["provider_key_id"],
+        )
     ))
     return result
 
@@ -150,12 +190,19 @@ def resolve_provider_configs(access_key: dict, protocol: str) -> list[dict]:
         provider = get_provider_by_id(slot["provider_id"], data)
         keys = [(entry.get("key") if isinstance(entry, dict) else entry)
                 for entry in (provider or {}).get("keys", [])]
+        if slot.get("provider_key_id") and not find_provider_key(provider, slot["provider_key_id"]):
+            continue
         if provider and provider.get("base_url") and any(isinstance(key, str) and key.strip() for key in keys):
             usable.append({**slot, "model": slot["model"] if slot["model_mode"] == "fixed" else ""})
-    configs = _build_provider_configs(usable, data)
-    configs = [config for config in configs if (
-        isinstance(config["api_key"], str) and config["api_key"].strip()
-    ) or config["provider"].get("key_rotation_enabled") is True]
+    configs = []
+    for config, slot in zip(_build_provider_configs(usable, data), usable):
+        if slot.get("provider_key_id"):
+            config["api_key"] = find_provider_key(config["provider"], slot["provider_key_id"])
+            config["key_pinned"] = True
+        if (isinstance(config["api_key"], str) and config["api_key"].strip()) or (
+            not config.get("key_pinned") and config["provider"].get("key_rotation_enabled") is True
+        ):
+            configs.append(config)
     if not configs:
         raise HTTPException(status_code=503, detail="此 Key 没有可用服务商，请检查服务商配置")
     return configs

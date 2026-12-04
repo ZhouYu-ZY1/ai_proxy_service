@@ -49,9 +49,12 @@ test('Usage cards render Chinese Token units from raw API counts', async () => {
                 return elements.get(id);
             },
         },
+        URLSearchParams,
         apiUrl: route => `/api${route}`,
         adminFetch: async url => {
-            assert.equal(url, '/api/usage-stats');
+            const request = new URL(url, 'http://test');
+            assert.equal(request.pathname, '/api/usage-stats');
+            assert.equal(request.searchParams.get('timezone_offset_minutes'), String(-new Date().getTimezoneOffset()));
             return { ok: true, json: async () => ({
                 total_tokens: 6242700000,
                 total_requests: 49978,
@@ -69,4 +72,29 @@ test('Usage cards render Chinese Token units from raw API counts', async () => {
     assert.equal(elements.get('usageTotalRequests').textContent, '49,978');
     assert.equal(elements.get('usageTodayRequests').textContent, '852');
     assert.ok(elements.get('usageUpdatedAt').textContent.startsWith('最后更新：'));
+});
+
+test('All Key scopes send the same browser timezone when loading today usage', async () => {
+    for (const offset of [-480, 300, -330]) {
+        const filter = {value: 'all'};
+        const calls = [];
+        const context = vm.createContext({
+            document: {getElementById: id => id === 'usageKeyFilter' ? filter : {textContent: ''}},
+            Date: class extends Date {getTimezoneOffset() {return offset;}},
+            URLSearchParams, apiUrl: route => `/api${route}`,
+            adminFetch: async url => {
+                calls.push(new URL(url, 'http://test'));
+                return {ok: true, json: async () => ({})};
+            },
+            showToast: message => assert.fail(message),
+        });
+        vm.runInContext(source, context);
+        for (const key of ['all', 'general', 'dedicated', 'all']) {
+            filter.value = key;
+            await context.loadUsageStats();
+            const request = calls.at(-1);
+            assert.equal(request.searchParams.get('timezone_offset_minutes'), String(-offset));
+            assert.equal(request.searchParams.get('access_key_id') || 'all', key);
+        }
+    }
 });
