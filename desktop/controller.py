@@ -11,6 +11,7 @@ from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, QUrl,
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkRequest
 
 from desktop.store import HistoryStore, milliseconds
+from desktop.events import RequestPublisher, merge_update
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,6 +28,7 @@ class ServiceController(QObject):
     event = Signal(str)
     command_result = Signal(str, str, str)
     stopped = Signal()
+    service_changed = Signal(dict)
 
     def __init__(self, data_dir, host=None, port=None, service_data_dir=None):
         super().__init__()
@@ -38,6 +40,16 @@ class ServiceController(QObject):
         self.service_data_dir = service_data_dir
         self.store = HistoryStore(Path(data_dir) / 'history.db')
         self.records = OrderedDict()
+        self.record_sequence = 0
+        self.pending_records = {}
+        self.publishers = {}
+        self.feed_timer = QTimer(self)
+        self.feed_timer.setSingleShot(True)
+        self.feed_timer.setInterval(50)
+        self.feed_timer.timeout.connect(self.flush_records)
+        self.output_timer = QTimer(self)
+        self.output_timer.setSingleShot(True)
+        self.output_timer.timeout.connect(self.read_output)
         self.logs = []
         self.tracked = {}
         self.saved_at = {}
@@ -87,7 +99,9 @@ class ServiceController(QObject):
                 'error': self.error, 'owned': self.process.state() != QProcess.ProcessState.NotRunning}
 
     def publish_status(self):
-        self.send_event('service', self.status())
+        status = self.status()
+        self.service_changed.emit(status)
+        self.send_event('service', status)
 
     def log(self, level, message):
         entry = {'time': time.strftime('%H:%M:%S'), 'level': level, 'message': message}
@@ -153,7 +167,8 @@ class ServiceController(QObject):
             self.error = '服务启动超过 30 秒，请查看服务日志。'
             self.stop()
 
-    def read_output(self):
+    def read_output(self, drain=False):
+        deadline = time.perf_counter() + .005
         while self.process.canReadLine():
             raw = bytes(self.process.readLine())
             try:
@@ -169,6 +184,10 @@ class ServiceController(QObject):
                     self.publish_status()
                 elif kind == 'request':
                     self.receive_record(event['data'])
+                elif kind == 'request-update':
+                    update = event['data']
+                    if update['id'] in self.records:
+                        self.receive_record(merge_update(self.records[update['id']], update))
                 elif kind == 'log':
                     self.add_log(event['data'])
                 elif kind == 'fatal':
@@ -179,6 +198,10 @@ class ServiceController(QObject):
                     self.command_result.emit(event['id'], json.dumps(event.get('data')), event.get('error', ''))
             except (ValueError, KeyError, TypeError) as exc:
                 self.log('ERROR', f'读取服务事件失败：{type(exc).__name__}')
+            if not drain and time.perf_counter() >= deadline:
+                if self.process.canReadLine():
+                    self.output_timer.start(0)
+                break
 
     def read_error(self):
         self.stderr_buffer += bytes(self.process.readAllStandardError())
@@ -197,6 +220,8 @@ class ServiceController(QObject):
     def receive_record(self, record):
         request_id = record['id']
         new = request_id not in self.records
+        self.record_sequence += 1
+        record['updateSequence'] = self.record_sequence
         self.records[request_id] = record
         if new and self.history_enabled:
             self.tracked[request_id] = milliseconds()
@@ -217,12 +242,25 @@ class ServiceController(QObject):
                 evicted.append(key)
                 self.tracked.pop(key, None)
                 self.saved_at.pop(key, None)
-        self.send_event('request', public_record(record))
+                self.pending_records.pop(key, None)
+                self.publishers.pop(key, None)
+        if request_id in self.records:
+            self.pending_records[request_id] = record
+            if not self.feed_timer.isActive():
+                self.feed_timer.start()
         if evicted:
             self.send_event('evict', evicted)
 
+    def flush_records(self):
+        pending, self.pending_records = self.pending_records, {}
+        for request_id, record in pending.items():
+            publisher = self.publishers.setdefault(request_id, RequestPublisher())
+            event = publisher.update(public_record(record))
+            if event:
+                self.send_event(event['type'], event['data'])
+
     def finished(self, exit_code, exit_status):
-        self.read_output()
+        self.read_output(drain=True)
         self.read_error()
         self.kill_timer.stop()
         self.start_timer.stop()
@@ -230,10 +268,20 @@ class ServiceController(QObject):
         self.service, self.healthy, self.started_at = 'stopped', False, None
         if exit_code and not expected:
             self.error = self.error or f'服务退出，退出码 {exit_code}。请查看服务日志。'
+        ended_at = milliseconds()
         for request_id, record in list(self.records.items()):
             if record['status'] == 'running':
                 record.update(status='interrupted', error='服务已停止，当前请求已中断。')
+                for item in [record, *record.get('attempts', [])]:
+                    if item is not record and item.get('status') != 'running':
+                        continue
+                    elapsed = item.get('elapsed', 0)
+                    if isinstance(item.get('startedAt'), (int, float)):
+                        item['elapsed'] = round(max(elapsed, (ended_at - item['startedAt']) / 1000), 3)
+                    if item is not record:
+                        item.update(status='interrupted', reason=record['error'])
                 self.receive_record(record)
+        self.flush_records()
         for request_id in self.pending_commands:
             self.command_result.emit(request_id, 'null', '服务已停止。')
         self.pending_commands.clear()

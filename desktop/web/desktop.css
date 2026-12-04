@@ -7,3 +7,17 @@
 .service-card[data-service=external] .service-state-badge{color:#a46b21;background:#fff6e8;border-color:#f0dfbd}
 .service-description{overflow-wrap:anywhere}
 .request-provider{max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--muted)}
+/* Long conversations only lay out the message cards near the scroll viewport. */
+.context-message,.replay-message{content-visibility:auto;contain-intrinsic-block-size:auto 56px}
+.request-route{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--muted)}
+.request-item{gap:8px}
+.request-message-preview{margin:-4px 0 0;width:50%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:400;line-height:1.7;color:#7e90aa}
+/* Keep streamed reply paints independent from the window behind the dialog. */
+.request-detail-dialog::backdrop{backdrop-filter:none}
+.request-group{min-width:0;border:1px solid #dce6f3;border-radius:11px;background:#f8faff;overflow:hidden}
+.request-group-toggle{display:flex;align-items:center;gap:12px;width:100%;padding:12px 17px;border:0;border-bottom:1px solid #e4ebf5;background:transparent;text-align:left;color:#7186a5;font-size:12px;cursor:pointer}
+.request-group-toggle:hover{background:#eef4fc}.request-group-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:-3px}
+.request-group-summary{font-weight:600;color:#536f97;white-space:nowrap}.request-group-statuses{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8b9db6}
+.request-group-action{margin-left:auto;white-space:nowrap}.request-group-toggle>.icon{width:14px;height:14px;flex-shrink:0;transition:transform .15s}.request-group[data-expanded=true] .request-group-toggle>.icon{transform:rotate(90deg)}
+.request-group-records{list-style:none;padding:0;margin:0;display:grid;gap:0}.request-group-records>.request-item{border:0;border-radius:0}.request-group-records>.request-item+.request-item,.request-group-records>.history-item+.history-item{border-top:1px solid #e4ebf5}.request-group-records .history-open{border:0;border-radius:0}
+@media(max-width:520px){.request-group-toggle{padding:11px 15px;gap:8px;font-size:11px}}

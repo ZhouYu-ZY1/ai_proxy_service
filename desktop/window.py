@@ -65,6 +65,7 @@ class Bridge(QObject):
             controller = self.controller
             result = None
             if method == 'snapshot':
+                controller.flush_records()
                 result = {'service': controller.status(), 'requests': [public_record(item) for item in reversed(controller.records.values())],
                           'logs': controller.logs, 'trayEnabled': self.window.tray_enabled}
             elif method == 'start':
@@ -114,7 +115,7 @@ class ManagerWindow(QMainWindow):
         self.exiting = False
         self.controller = ServiceController(data_dir, host, port, service_data_dir)
         self.controller.stopped.connect(self.finish_exit)
-        self.controller.event.connect(self.update_tray)
+        self.controller.service_changed.connect(self.update_tray)
         self.view = QWebEngineView(self)
         self.profile = QWebEngineProfile('ai-proxy-desktop', self)
         self.profile.setPersistentStoragePath(str(Path(data_dir) / 'web'))
@@ -144,7 +145,7 @@ class ManagerWindow(QMainWindow):
         self.tray.activated.connect(lambda reason: self.restore() if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick) else None)
         self.tray.setToolTip('AI Proxy · 已停止')
         self.tray.show()
-        self.update_tray(json.dumps({'type': 'service', 'data': self.controller.status()}))
+        self.update_tray(self.controller.status())
         geometry = self.settings.value('geometry')
         if geometry:
             self.restoreGeometry(geometry)
@@ -153,11 +154,8 @@ class ManagerWindow(QMainWindow):
         if success:
             self.controller.check_health()
 
-    def update_tray(self, encoded):
-        event = json.loads(encoded)
-        if event['type'] != 'service':
-            return
-        status = event['data']['service']
+    def update_tray(self, info):
+        status = info['service']
         names = {'stopped': '已停止', 'starting': '启动中', 'running': '运行中', 'stopping': '停止中', 'restarting': '重启中', 'external': '端口已占用'}
         self.tray.setToolTip('AI Proxy · ' + names.get(status, status))
         self.start_action.setEnabled(status == 'stopped')

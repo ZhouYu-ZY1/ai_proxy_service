@@ -20,6 +20,21 @@ import httpx
 from desktop.store import HistoryStore
 from desktop.payloads import display_messages, replay_body
 from desktop.monitor import RequestMonitor, upstream_hooks, current_record
+from desktop.events import merge_update
+
+
+def expand_events(emit):
+    """Assert on reconstructed records while exercising the compact wire protocol."""
+    records = {}
+    def receive(event):
+        if event['type'] == 'request':
+            records[event['data']['id']] = copy.deepcopy(event['data'])
+        elif event['type'] == 'request-update':
+            record = records[event['data']['id']]
+            merge_update(record, event['data'])
+            event = {'type': 'request', 'data': copy.deepcopy(record)}
+        emit(event)
+    return receive
 
 
 def free_port():
@@ -143,13 +158,14 @@ class PayloadTests(unittest.TestCase):
         from desktop.worker import select_attempt
         record = {'attempts': [
             {'id': 'winner', 'baseUrl': 'https://shared', 'actualModel': 'x', 'providerId': 'p1', 'slot': 1, 'status': 'running',
-             'provider': 'first', 'keyName': 'first-key', 'keyMasked': 'first-mask'},
+             'provider': 'first', 'keyName': 'first-key', 'keyMasked': 'first-mask', 'routeName': '直连'},
             {'id': 'loser', 'baseUrl': 'https://shared', 'actualModel': 'x', 'providerId': 'p2', 'slot': 2, 'status': 'running',
-             'provider': 'second', 'keyName': 'second-key', 'keyMasked': 'second-mask'},
+             'provider': 'second', 'keyName': 'second-key', 'keyMasked': 'second-mask', 'routeName': '备用代理'},
         ]}
         select_attempt(record, base_url='https://shared', model='x', provider_id='p1', slot=1)
         self.assertEqual(record['_selected'], 'winner')
         self.assertEqual(record['keyName'], 'first-key')
+        self.assertEqual(record['routeName'], '直连')
 
     def test_replay_preserves_tools_structured_parts_and_original(self):
         body = {'model': 'openai-high', 'stream': True, 'tools': [{'type': 'function'}],
@@ -187,7 +203,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
                 pass
             await send({'type': 'http.response.start', 'status': 200, 'headers': [(b'content-type', b'text/event-stream')]})
             await send({'type': 'http.response.body', 'body': b'data: [DONE]\n\n'})
-        monitor = RequestMonitor(application, events.append)
+        monitor = RequestMonitor(application, expand_events(events.append))
         with patch('desktop.monitor.MAX_BODY', 20):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=monitor), base_url='http://local') as client:
                 response = await client.post('/v1/chat/completions', json={'messages': [{'role': 'user', 'content': 'large test'}]})
@@ -212,6 +228,26 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             current_record.reset(token)
 
+    async def test_monitor_records_actual_network_route_name_without_proxy_credentials(self):
+        from core.forward.proxy_manager import ProxyRoute
+        record = {'model': 'x', 'attempts': [], '_emit': lambda: None, '_scope': {'state': {}}}
+        token = current_record.set(record)
+        try:
+            hooks = upstream_hooks(lambda: {'providers': []})
+            routes = [ProxyRoute('direct', '直连', None),
+                      ProxyRoute('socks', '备用 SOCKS5', 'socks5h://private-user:private-password@proxy.test:1080'),
+                      ProxyRoute('gateway', 'URL 网关', None, url_gateway='https://gateway.test', url_auth_token='private-token')]
+            for route in routes:
+                with self.subTest(route=route.name):
+                    record['_scope']['state']['proxy_route'] = route
+                    request = httpx.Request('POST', 'https://upstream.test/v1/chat/completions', json={'model': 'x'})
+                    await hooks['request'][0](request)
+                    self.assertEqual(record['routeName'], route.name)
+                    self.assertEqual(record['attempts'][-1]['routeName'], route.name)
+                    self.assertNotIn('private-', json.dumps(record['attempts']))
+        finally:
+            current_record.reset(token)
+
     async def test_sse_bytes_unchanged_and_live_updates(self):
         events = []
         chunks = [b'data: {"choices":[{"delta":{"content":"he', b'llo"}}]}\n\n',
@@ -224,7 +260,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
                 await send({'type': 'http.response.body', 'body': chunk, 'more_body': True})
                 await asyncio.sleep(.01)
             await send({'type': 'http.response.body', 'body': b'', 'more_body': False})
-        monitor = RequestMonitor(application, events.append)
+        monitor = RequestMonitor(application, expand_events(events.append))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=monitor), base_url='http://local') as client:
             response = await client.post('/v1/chat/completions', json={'model': 'x', 'messages': [{'role': 'user', 'content': 'title'}], 'stream': True})
         self.assertEqual(response.content, b''.join(chunks))
@@ -240,7 +276,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             await receive()
             await send({'type': 'http.response.start', 'status': 401, 'headers': []})
             await send({'type': 'http.response.body', 'body': b'{"detail":"Unauthorized"}'})
-        monitor = RequestMonitor(application, events.append)
+        monitor = RequestMonitor(application, expand_events(events.append))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=monitor), base_url='http://local') as client:
             for _ in range(2):
                 await client.post('/v1/chat/completions', headers={'x-request-id': 'same', 'anthropic-version': '2023-06-01', 'anthropic-beta': 'test-beta', 'authorization': 'Bearer secret-do-not-retain'}, json={'messages': []})
@@ -262,8 +298,9 @@ class WorkerIntegrationTests(unittest.TestCase):
                                        stderr=subprocess.PIPE, text=True, encoding='utf-8')
             events = queue.Queue()
             def read():
+                emit = expand_events(events.put)
                 for line in process.stdout:
-                    events.put(json.loads(line))
+                    emit(json.loads(line))
             thread = threading.Thread(target=read, daemon=True)
             thread.start()
             def until(predicate):
@@ -317,8 +354,9 @@ class WorkerIntegrationTests(unittest.TestCase):
                                        stderr=subprocess.PIPE, text=True, encoding='utf-8')
             events = queue.Queue()
             def read():
+                emit = expand_events(events.put)
                 for line in process.stdout:
-                    events.put(json.loads(line))
+                    emit(json.loads(line))
             thread = threading.Thread(target=read, daemon=True)
             thread.start()
             seen = []

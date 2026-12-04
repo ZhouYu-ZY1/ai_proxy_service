@@ -61,6 +61,7 @@ def select_attempt(record, attempt_id=None, base_url=None, model=None, provider_
         chosen = candidates[-1]
         record['_selected'] = chosen['id']
         record.update({field: chosen[field] for field in ('provider', 'baseUrl', 'actualModel', 'keyName', 'keyMasked')})
+        record['routeName'] = chosen.get('routeName', record.get('routeName', '未知'))
 
 
 def install_observer_hooks():

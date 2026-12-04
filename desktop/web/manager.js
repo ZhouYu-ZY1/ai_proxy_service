@@ -1,7 +1,8 @@
 (() => {
   'use strict';
   const $ = id => document.getElementById(id);
-  const number = value => new Intl.NumberFormat('en-US').format(value);
+  const numberFormatter=new Intl.NumberFormat('en-US');
+  const number = value => numberFormatter.format(value);
   const escape = value => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
   const state = {service:'stopped',uptime:0,pid:null,updatedAt:Date.now(),filter:'all',query:'',paused:false,errorsOnly:false,unread:0,tray:false,pending:null,logs:[],requests:[]};
   let serviceInfo={healthy:false,address:'',listenAddress:'',error:''};
@@ -12,7 +13,28 @@
   const replayDrafts=new Map();
   const historyState={ready:false,busy:false,config:{enabled:false,value:7,unit:'days'},records:[],query:'',error:'',expiryTimer:null};
   let historyWork=Promise.resolve();
+  const titleCache=new WeakMap(),dirtyRequests=new Set(),logNodes=new Map(),detailFields=new Set();
+  const messageGroupCache=new WeakMap(),elapsedClocks=new WeakMap(),requestOrder=new WeakMap(),requestStarts=new WeakMap();
+  const requestGroups={nodes:new Map(),expanded:new Set()},historyGroups={nodes:new Map(),expanded:new Set()};
+  let requestSequence=0,groupSequence=0,requestStartSequence=0;
+  let activePage='overview',renderTimer=null,requestListDirty=true,countsDirty=true,logsDirty=true,detailDirty=false,serviceDirty=false;
+  function scheduleRender(){
+    if(renderTimer===null&&!document.hidden)renderTimer=setTimeout(flushRender,50);
+  }
+  function flushRender(){
+    renderTimer=null;if(document.hidden)return;
+    if(!$('requestDetailDialog').open){
+      if(serviceDirty){renderService();serviceDirty=false;}
+      if(countsDirty){renderCounts();countsDirty=false;}
+      if(activePage==='requests'&&(requestListDirty||dirtyRequests.size)){
+        renderRequests(requestListDirty);requestListDirty=false;dirtyRequests.clear();
+      }
+      if(activePage==='logs'&&logsDirty){renderLogs();logsDirty=false;}
+    }
+    if(detailDirty){renderRequestDetail(new Set(detailFields));detailFields.clear();detailDirty=false;}
+  }
   function requestTitle(request){
+    const cached=titleCache.get(request);if(cached?.messages===request.messages)return cached.title;
     const message=(request.messages||[]).findLast(item=>item.role==='user');
     if(!message)return '暂无用户消息';
     let content=message.content;
@@ -20,7 +42,82 @@
       const blocks=JSON.parse(content);
       if(Array.isArray(blocks))content=blocks.filter(item=>typeof item?.text==='string').map(item=>item.text).join(' ')||'（图片或结构化消息）';
     }catch{}
-    return content.trim().replace(/\s+/g,' ')||'（用户消息为空）';
+    const title=content.trim().replace(/\s+/g,' ')||'（用户消息为空）';
+    titleCache.set(request,{messages:request.messages,title});return title;
+  }
+  function messageGroupKey(request){
+    const messages=request.messages||[],cached=messageGroupCache.get(request);
+    if(cached?.messages===messages)return cached.key;
+    const users=[];
+    for(let index=messages.length-1;index>=0&&users.length<2;index--)if(messages[index].role==='user')users.unshift(messages[index].content);
+    const key=users.length?'messages:'+JSON.stringify(users):'request:'+request.id;
+    messageGroupCache.set(request,{messages,key});return key;
+  }
+  function markRequestUpdate(request){
+    if(!requestStarts.has(request))requestStarts.set(request,{time:Date.now(),order:++requestStartSequence});
+    if(Number.isFinite(request.startedAt))requestStarts.get(request).time=request.startedAt;
+    const order=Number.isFinite(request.updateSequence)?request.updateSequence:requestSequence+1;
+    requestSequence=Math.max(requestSequence,order);requestOrder.set(request,order);
+    elapsedSeconds(request);
+  }
+  function compareRequestStart(a,b){
+    const startA=requestStarts.get(a),startB=requestStarts.get(b);
+    return startB.time-startA.time||startB.order-startA.order;
+  }
+  function elapsedSeconds(record,live=true,now=performance.now()){
+    const elapsed=Number(record.elapsed)||0;
+    if(!live||record.status!=='running')return elapsed;
+    let clock=elapsedClocks.get(record);
+    if(!clock||clock.sample!==elapsed||clock.startedAt!==record.startedAt){
+      const age=Number.isFinite(record.startedAt)?Math.max(0,(Date.now()-record.startedAt)/1000):elapsed;
+      clock={sample:elapsed,startedAt:record.startedAt,base:Math.max(elapsed,age),anchor:now};elapsedClocks.set(record,clock);
+    }
+    return clock.base+Math.max(0,now-clock.anchor)/1000;
+  }
+  function renderGroupedRows(rows,records,view,requestFor,itemClass,markup,update){
+    const groups=new Map(),existing=new Map([...rows.querySelectorAll('.'+itemClass)].map(item=>[item.dataset.id,item]));
+    for(const record of records){
+      const key=messageGroupKey(requestFor(record));
+      if(!groups.has(key))groups.set(key,[]);
+      groups.get(key).push(record);
+    }
+    const wantedItems=new Set(),wantedRoots=new Set(),nextNodes=new Map();
+    let position=0;
+    for(const [key,members] of groups){
+      let parent=rows,root=null,shown=members;
+      if(members.length>1){
+        root=view.nodes.get(key);
+        if(!root){
+          root=document.createElement('li');root.className='request-group';root._groupKey=key;
+          const controls='requestGroupRecords'+(++groupSequence);
+          root.innerHTML='<button type="button" class="request-group-toggle" aria-controls="'+controls+'"><span class="request-group-summary"></span><span class="request-group-statuses"></span><span class="request-group-action"></span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button><ul class="request-group-records" id="'+controls+'"></ul>';
+        }
+        const expanded=view.expanded.has(key),button=root.querySelector('.request-group-toggle'),counts=new Map();
+        for(const member of members){const status=requestFor(member).status;counts.set(status,(counts.get(status)||0)+1);}
+        setDetailText(button.querySelector('.request-group-summary'),members.length+' 次请求');
+        setDetailText(button.querySelector('.request-group-statuses'),[...counts].map(([status,count])=>count+' '+labels[status]).join(' · '));
+        setDetailText(button.querySelector('.request-group-action'),expanded?'收起':'展开');
+        button.setAttribute('aria-expanded',String(expanded));root.dataset.expanded=String(expanded);
+        parent=root.querySelector('.request-group-records');shown=expanded?members:members.slice(0,1);nextNodes.set(key,root);
+      }
+      shown.forEach((record,index)=>{
+        let item=existing.get(record.id);const created=!item;
+        if(created){const template=document.createElement('template');template.innerHTML=markup(record);item=template.content.firstElementChild;}
+        item._request=requestFor(record);update(item,record,created);wantedItems.add(item);
+        if(root){if(parent.children[index]!==item)parent.insertBefore(item,parent.children[index]||null);}
+        else root=item;
+      });
+      wantedRoots.add(root);if(rows.children[position]!==root)rows.insertBefore(root,rows.children[position]||null);position++;
+    }
+    for(const item of existing.values())if(!wantedItems.has(item))item.remove();
+    for(const root of [...rows.children])if(!wantedRoots.has(root))root.remove();
+    view.nodes=nextNodes;
+  }
+  function toggleRequestGroup(event,view,render){
+    const button=event.target.closest('.request-group-toggle');if(!button)return false;
+    const key=button.closest('.request-group')._groupKey;
+    if(view.expanded.has(key))view.expanded.delete(key);else view.expanded.add(key);
+    render();button.focus({preventScroll:true});return true;
   }
   function formatHistoryTime(stamp){return new Date(stamp).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});}
   function historyMarkup(record){
@@ -30,12 +127,7 @@
     const rows=$('historyRows'),now=Date.now();
     const retained=historyState.records.filter(record=>record.expiresAt>now);
     const visible=retained.filter(record=>!historyState.query||requestTitle(record.snapshot).toLowerCase().includes(historyState.query));
-    const existing=new Map([...rows.children].map(item=>[item.dataset.id,item])),wanted=new Set(visible.map(record=>record.id));
-    for(const [id,item] of existing)if(!wanted.has(id))item.remove();
-    visible.forEach((record,index)=>{
-      let item=existing.get(record.id);
-      if(!item||!item.isConnected){const template=document.createElement('template');template.innerHTML=historyMarkup(record);item=template.content.firstChild;rows.insertBefore(item,rows.children[index]||null);}
-      else if(rows.children[index]!==item)rows.insertBefore(item,rows.children[index]||null);
+    renderGroupedRows(rows,visible,historyGroups,record=>record.snapshot,'history-item',historyMarkup,(item,record)=>{
       const request=record.snapshot,title=requestTitle(request),button=item.querySelector('.history-open');
       setDetailText(item.querySelector('.history-title'),title);item.querySelector('.history-title').title=title;
       setDetailText(item.querySelector('.history-time'),formatHistoryTime(record.capturedAt));item.querySelector('.history-time').dateTime=new Date(record.capturedAt).toISOString();
@@ -109,8 +201,11 @@
   }
   function replayMessageMarkup(item,draft){
     const message=item.message,expanded=draft.expanded.has(item.id),edited=message.content!==item.original;
-    const preview=message.content.trim().replace(/\s+/g,' ')||'（空消息）';
-    return '<article class="replay-message" data-message-id="'+item.id+'" data-role="'+message.role+'" data-edited="'+edited+'"><div class="replay-message-header"><button class="replay-message-toggle" data-replay-toggle="'+item.id+'" type="button" aria-expanded="'+expanded+'" aria-controls="replayEditorWrap'+item.id+'"><svg class="icon"><use href="#i-chevron"/></svg><span class="replay-message-label">'+escape(message.name||roleNames[message.role])+'</span><span class="replay-message-preview">'+escape(preview)+'</span></button><span class="replay-edited"'+(edited?'':' hidden')+'>已修改</span><button class="replay-delete" data-replay-delete="'+item.id+'" type="button" aria-label="删除第 '+(draft.items.indexOf(item)+1)+' 条'+escape(roleNames[message.role])+'"><svg class="icon"><use href="#i-close"/></svg>删除</button></div><div class="replay-editor-wrap" id="replayEditorWrap'+item.id+'"'+(expanded?'':' hidden')+'><textarea class="replay-editor" data-replay-editor="'+item.id+'" aria-label="编辑第 '+(draft.items.indexOf(item)+1)+' 条'+escape(roleNames[message.role])+'" spellcheck="false">'+escape(message.content)+'</textarea><p class="replay-editor-note">'+escape(roleNames[message.role])+' · <span data-replay-size>'+number(message.content.length)+'</span> 字符</p></div></article>';
+    const preview=message.content.slice(0,160).trim().replace(/\s+/g,' ')||'（空消息）';
+    return '<article class="replay-message" data-message-id="'+item.id+'" data-role="'+message.role+'" data-edited="'+edited+'"><div class="replay-message-header"><button class="replay-message-toggle" data-replay-toggle="'+item.id+'" type="button" aria-expanded="'+expanded+'" aria-controls="replayEditorWrap'+item.id+'"><svg class="icon"><use href="#i-chevron"/></svg><span class="replay-message-label">'+escape(message.name||roleNames[message.role])+'</span><span class="replay-message-preview">'+escape(preview)+'</span></button><span class="replay-edited"'+(edited?'':' hidden')+'>已修改</span><button class="replay-delete" data-replay-delete="'+item.id+'" type="button" aria-label="删除第 '+(draft.items.indexOf(item)+1)+' 条'+escape(roleNames[message.role])+'"><svg class="icon"><use href="#i-close"/></svg>删除</button></div><div class="replay-editor-wrap" id="replayEditorWrap'+item.id+'"'+(expanded?'':' hidden')+'>'+(expanded?replayEditorMarkup(item,draft):'')+'</div></article>';
+  }
+  function replayEditorMarkup(item,draft){
+    return '<textarea class="replay-editor" data-replay-editor="'+item.id+'" aria-label="编辑第 '+(draft.items.indexOf(item)+1)+' 条'+escape(roleNames[item.message.role])+'" spellcheck="false">'+escape(item.message.content)+'</textarea><p class="replay-editor-note">'+escape(roleNames[item.message.role])+' · <span data-replay-size>'+number(item.message.content.length)+'</span> 字符</p>';
   }
   function renderReplaySummary(){
     const draft=detailView.draft;if(!draft)return;
@@ -146,27 +241,29 @@
     }catch(error){toast(error.message);}
     finally{if(detailView.draft)renderReplaySummary();}
   }
-  function viewSourceRequest(){
+  async function viewSourceRequest(){
     const id=detailView.request?.sourceRequestId;if(!id)return;
     const live=state.requests.find(item=>item.id===id);
     if(live){openRequestDetail(id,null);return;}
-    const archive=historyState.records.find(item=>item.id===id&&item.expiresAt>Date.now());
+    let archive=historyState.records.find(item=>item.id===id&&item.expiresAt>Date.now());
+    if(!archive){await refreshHistory();archive=historyState.records.find(item=>item.id===id&&item.expiresAt>Date.now());}
+    if(detailView.request?.sourceRequestId!==id)return;
     if(archive){openRequestDetail(id,null,archive);return;}
     toast('原请求已不在当前列表或保留期限内。');
   }
   function messageMarkup(message,index,expanded){
-    return '<article class="context-message" data-role="'+message.role+'"><div class="message-heading"><button class="message-toggle" data-message-toggle="'+index+'" aria-expanded="'+expanded+'" aria-controls="contextMessage'+index+'"><svg class="icon"><use href="#i-chevron"/></svg><span class="message-role '+message.role.toUpperCase()+'">'+message.role.toUpperCase()+'</span><span class="message-name">'+escape(message.name||roleNames[message.role])+'</span><span class="message-size">'+number(message.content.length)+' 字符</span></button><button class="copy-inline message-copy" data-copy-message="'+index+'" aria-label="复制第 '+(index+1)+' 条消息" title="复制消息"><svg class="icon"><use href="#i-copy"/></svg></button></div><pre class="message-content" id="contextMessage'+index+'"'+(expanded?'':' hidden')+'>'+escape(message.content)+'</pre></article>';
+    return '<article class="context-message" data-role="'+message.role+'"><div class="message-heading"><button class="message-toggle" data-message-toggle="'+index+'" aria-expanded="'+expanded+'" aria-controls="contextMessage'+index+'"><svg class="icon"><use href="#i-chevron"/></svg><span class="message-role '+message.role.toUpperCase()+'">'+message.role.toUpperCase()+'</span><span class="message-name">'+escape(message.name||roleNames[message.role])+'</span><span class="message-size">'+number(message.content.length)+' 字符</span></button><button class="copy-inline message-copy" data-copy-message="'+index+'" aria-label="复制第 '+(index+1)+' 条消息" title="复制消息"><svg class="icon"><use href="#i-copy"/></svg></button></div><pre class="message-content" id="contextMessage'+index+'"'+(expanded?'':' hidden')+'>'+(expanded?escape(message.content):'')+'</pre></article>';
   }
   function renderAttempts(request){
-    const rows=$('attemptList'),attempts=request.attempts||[];
+    const rows=$('attemptList'),attempts=(request.attempts||[]).slice().reverse();
     const signature=JSON.stringify(attempts.map(attempt=>attempt.id));
     if(rows.dataset.signature!==signature){
-      rows.innerHTML=attempts.map((attempt,index)=>'<li class="attempt-item"><div class="attempt-heading"><span class="attempt-title">'+(index===0?'首次请求':'重试 '+index)+'<span class="attempt-time"></span></span><span class="attempt-outcome"><span class="attempt-elapsed"></span><span class="attempt-state"></span></span></div><div class="attempt-card"><div class="attempt-provider"></div><div class="attempt-url"></div><div class="attempt-route"><span class="attempt-model"></span><span class="attempt-key"></span></div><p class="attempt-reason"></p></div></li>').join('');
+      rows.innerHTML=attempts.map((attempt,index)=>{const number=attempts.length-1-index;return '<li class="attempt-item"><div class="attempt-heading"><span class="attempt-title">'+(number===0?'首次请求':'重试 '+number)+'<span class="attempt-time"></span></span><span class="attempt-outcome"><span class="attempt-elapsed"></span><span class="attempt-state"></span></span></div><div class="attempt-card"><div class="attempt-provider"></div><div class="attempt-url"></div><div class="attempt-route"><span class="attempt-model"></span><span class="attempt-key"></span></div><p class="attempt-reason"></p></div></li>';}).join('');
       rows.dataset.signature=signature;
     }
     attempts.forEach((attempt,index)=>{
-      const row=rows.children[index];row.dataset.status=attempt.status;
-      const fields={'.attempt-time':attempt.time,'.attempt-elapsed':attempt.elapsed.toFixed(1)+' s','.attempt-state':labels[attempt.status],'.attempt-provider':attempt.provider,'.attempt-url':attempt.baseUrl,'.attempt-model':attempt.actualModel,'.attempt-key':attempt.keyMasked,'.attempt-reason':attempt.reason};
+      const row=rows.children[index];row.dataset.status=attempt.status;row._attempt=attempt;
+      const fields={'.attempt-time':attempt.time,'.attempt-elapsed':elapsedSeconds(attempt,!detailView.archive&&request.status==='running').toFixed(1)+' s','.attempt-state':labels[attempt.status],'.attempt-provider':attempt.provider,'.attempt-url':attempt.baseUrl,'.attempt-model':attempt.actualModel,'.attempt-key':attempt.keyMasked,'.attempt-reason':attempt.reason};
       for(const [selector,value] of Object.entries(fields))setDetailText(row.querySelector(selector),value);
       row.querySelector('.attempt-key').title=attempt.keyName;
     });
@@ -175,33 +272,49 @@
     $('attemptRecordNote').hidden=!missing;
     $('attemptRecordNote').textContent=missing?'已收到重试次数，部分尝试的详细记录尚未提供。':'';
   }
-  function setDetailText(element,value){if(element.textContent!==value)element.textContent=value;}
-  function renderRequestDetail(){
+  function setDetailText(element,value){value=String(value??'');if(element.textContent!==value)element.textContent=value;}
+  function setReply(element,value){
+    const previous=element._reply||'';if(value===previous)return;
+    if(element.firstChild?.nodeType===Node.TEXT_NODE&&value.startsWith(previous))element.firstChild.appendData(value.slice(previous.length));
+    else element.textContent=value;
+    element._reply=value;
+  }
+  function renderRequestDetail(fields=null){
     const request=detailView.request;if(!$('requestDetailDialog').open||!request)return;
-    const position=$('contextPanel').scrollTop;
-    $('detailLineage').hidden=!request.sourceRequestId||detailView.tab==='edit';
-    $('viewSourceRequest').textContent=request.sourceTitle||request.sourceRequestId||'';
-    $('viewSourceRequest').title='查看原请求：'+(request.sourceRequestId||'');
-    setDetailText($('detailId'),request.id);setDetailText($('detailUrl'),request.baseUrl);
-    setDetailText($('detailRequestedModel'),request.model);setDetailText($('detailActualModel'),request.actualModel);
-    setDetailText($('detailTokens'),number(request.tokens));setDetailText($('detailElapsed'),request.elapsed.toFixed(1)+' s');
-    const badge=$('detailStatus');if(badge.dataset.status!==request.status){badge.innerHTML=statusMarkup(request);badge.dataset.status=request.status;}
-    const messages=request.messages||[],signature=JSON.stringify(messages);
-    if(detailView.contextSignature!==signature){
-      const expanded=new Set([...$('contextMessages').querySelectorAll('[aria-expanded=true]')].map(button=>Number(button.dataset.messageToggle)));
-      $('contextMessages').innerHTML=messages.map((message,index)=>messageMarkup(message,index,detailView.contextSignature===null?index===messages.length-1:expanded.has(index))).join('');
-      detailView.contextSignature=signature;
+    const changed=(...names)=>!fields||names.some(name=>fields.has(name));
+    if(changed('sourceRequestId','sourceTitle')){
+      $('detailLineage').hidden=!request.sourceRequestId||detailView.tab==='edit';
+      setDetailText($('viewSourceRequest'),request.sourceTitle||request.sourceRequestId||'');
+      $('viewSourceRequest').title='查看原请求：'+(request.sourceRequestId||'');
     }
-    setDetailText($('detailRetryCount'),String(request.retries));
-    setDetailText($('detailReply'),request.response||(request.status==='running'?'等待上游返回内容…':request.status==='failed'?'请求失败，上游未返回回复。':'未收到回复内容。'));
-    $('detailReply').classList.toggle('empty',!request.response);
-    setDetailText($('replayReply'),request.response||'（尚无回复）');
-    $('replayReply').classList.toggle('empty',!request.response);
-    setDetailText($('detailReplyState'),request.status==='running'?(detailView.archive?'记录时仍在生成':'实时生成中'):request.status==='completed'?'回复已完成':request.status==='interrupted'?'回复已中断':'请求失败');
-    renderAttempts(request);
-    applyMessageCategories();
-    updateCopySelection();
-    $('contextPanel').scrollTop=position;
+    if(changed('id'))setDetailText($('detailId'),request.id);
+    if(changed('baseUrl'))setDetailText($('detailUrl'),request.baseUrl);
+    if(changed('model'))setDetailText($('detailRequestedModel'),request.model);
+    if(changed('actualModel'))setDetailText($('detailActualModel'),request.actualModel);
+    if(changed('tokens'))setDetailText($('detailTokens'),number(request.tokens));
+    if(changed('elapsed','status'))setDetailText($('detailElapsed'),elapsedSeconds(request,!detailView.archive).toFixed(1)+' s');
+    if(changed('status')){
+      const badge=$('detailStatus');if(badge.dataset.status!==request.status){badge.innerHTML=statusMarkup(request);badge.dataset.status=request.status;}
+    }
+    const messages=request.messages||[],signature=messages;
+    if(changed('messages')&&detailView.contextSignature!==signature){
+      const position=$('contextPanel').scrollTop;
+      const expanded=new Set([...$('contextMessages').querySelectorAll('[aria-expanded=true]')].map(button=>Number(button.dataset.messageToggle)));
+      $('contextMessages').innerHTML=messages.map((message,index)=>messageMarkup(message,index,detailView.contextSignature===null?index===messages.length-1&&message.content.length<=16000:expanded.has(index))).join('');
+      detailView.contextSignature=signature;
+      applyMessageCategories();
+      $('contextPanel').scrollTop=position;
+    }
+    if(changed('retries'))setDetailText($('detailRetryCount'),String(request.retries));
+    if(detailView.tab==='context'&&changed('response','status')){
+      setReply($('detailReply'),request.response||(request.status==='running'?'等待上游返回内容…':request.status==='failed'?'请求失败，上游未返回回复。':'未收到回复内容。'));
+      $('detailReply').classList.toggle('empty',!request.response);
+    }else if(detailView.tab==='edit'&&changed('response','status')){
+      setReply($('replayReply'),request.response||'（尚无回复）');
+      $('replayReply').classList.toggle('empty',!request.response);
+    }
+    if(changed('status'))setDetailText($('detailReplyState'),request.status==='running'?(detailView.archive?'记录时仍在生成':'实时生成中'):request.status==='completed'?'回复已完成':request.status==='interrupted'?'回复已中断':'请求失败');
+    if(detailView.tab==='attempts'&&changed('attempts','retries','status'))renderAttempts(request);
   }
   function selectDetailTab(tab,focus=false){
     detailView.tab=['context','attempts','edit'].includes(tab)?tab:'context';
@@ -219,6 +332,7 @@
     $('detailLineage').hidden=editing||!detailView.request?.sourceRequestId;
     if(editing)renderReplay();
     updateCopySelection();
+    renderRequestDetail();
   }
   function openRequestDetail(id,opener,archive=null){
     if(archive&&archive.expiresAt<=Date.now()){toast('该历史请求已到期。');refreshHistory();return;}
@@ -258,7 +372,7 @@
     const messages=detailView.tab==='edit'&&detailView.draft?ServiceManagerReplay.messages(detailView.draft):request.messages||[];
     const sections=messages.filter(message=>selected.has(message.role)).map(message=>'['+message.role+(message.name?' · '+message.name:'')+']\n'+message.content);
     if(selected.has('response'))sections.push('[assistant · 当前回复]\n'+(request.response||'（尚无回复）'));
-    const text=context?sections.join('\n\n'):(request.attempts||[]).map((attempt,index)=>(index===0?'首次请求':'重试 '+index)+' · '+attempt.time+' · '+labels[attempt.status]+' · '+attempt.elapsed.toFixed(1)+' s\n'+attempt.provider+'\n'+attempt.baseUrl+'\n'+attempt.actualModel+' · '+attempt.keyMasked+'\n'+attempt.reason).join('\n\n');
+    const text=context?sections.join('\n\n'):(request.attempts||[]).map((attempt,index)=>(index===0?'首次请求':'重试 '+index)+' · '+attempt.time+' · '+labels[attempt.status]+' · '+elapsedSeconds(attempt,!detailView.archive&&request.status==='running').toFixed(1)+' s\n'+attempt.provider+'\n'+attempt.baseUrl+'\n'+attempt.actualModel+' · '+attempt.keyMasked+'\n'+attempt.reason).reverse().join('\n\n');
     if(!text){toast('所选分类暂无内容。');return;}
     copy(text,context?'当前显示内容已复制':'重试记录已复制');
   }
@@ -267,7 +381,18 @@
   function renderLogs(){
     const consoleBox=$('logConsole'),oldTop=consoleBox.scrollTop;
     const logs=state.logs.filter(log=>!state.errorsOnly || log.level==='ERROR');
-    $('logLines').innerHTML=logs.length?logs.map(log=>`<div class="log-line"><span class="log-time">${escape(log.time)}</span><span class="log-level ${escape(log.level)}">${escape(log.level)}</span><span class="log-message ${log.level==='ERROR'?'error':''}">${escape(log.message)}</span></div>`).join(''):'<div style="color:#8d95ac;padding:12px 0">暂无错误日志。</div>';
+    const wanted=new Set(logs),lines=$('logLines');
+    for(const [log,node] of logNodes)if(!wanted.has(log)){node.remove();logNodes.delete(log);}
+    lines.querySelector('.log-empty')?.remove();
+    const fragment=document.createDocumentFragment();
+    for(const log of logs)if(!logNodes.has(log)){
+      const template=document.createElement('template');
+      template.innerHTML=`<div class="log-line"><span class="log-time">${escape(log.time)}</span><span class="log-level ${escape(log.level)}">${escape(log.level)}</span><span class="log-message ${log.level==='ERROR'?'error':''}">${escape(log.message)}</span></div>`;
+      const node=template.content.firstChild;logNodes.set(log,node);fragment.append(node);
+    }
+    lines.append(fragment);
+    logs.forEach((log,index)=>{const node=logNodes.get(log);if(lines.children[index]!==node)lines.insertBefore(node,lines.children[index]||null);});
+    if(!logs.length)lines.innerHTML='<div class="log-empty" style="color:#8d95ac;padding:12px 0">暂无日志。</div>';
     $('logCount').textContent=`${logs.length} 条`;
     $('logFollowState').textContent=state.paused?`已暂停滚动${state.unread?' · '+state.unread+' 条新日志':''}`:'正在跟随最新日志';
     $('jumpToLatest').hidden=!state.paused;
@@ -279,46 +404,79 @@
   }
   function requestMatches(request){return (state.filter==='all'||request.status===state.filter||(state.filter==='failed'&&request.status==='interrupted'))&&(!state.query||`${requestTitle(request)} ${request.id} ${request.model} ${request.actualModel} ${request.provider} ${request.baseUrl} ${request.keyName} ${request.keyMasked}`.toLowerCase().includes(state.query));}
   function statusMarkup(request){return `<span class="state ${request.status}">${request.status==='running'?'<span class="pulse-bars" aria-hidden="true"><i></i><i></i><i></i></span>':request.status==='completed'?'<svg class="icon" style="width:11px;height:11px"><use href="#i-check"/></svg>':'<svg class="icon" style="width:11px;height:11px"><use href="#i-info"/></svg>'}${labels[request.status]}</span>`;}
-  function requestMarkup(request){return `<li class="request-item" data-id="${escape(request.id)}"><div class="request-heading"><h3 class="request-title" title="${escape(requestTitle(request))}">${escape(requestTitle(request))}</h3><span class="request-origin"${request.sourceRequestId?'':' hidden'}>独立重发</span></div><div class="request-top"><div class="request-url-wrap"><span class="request-url">${escape(request.baseUrl)}</span><button class="copy-inline" data-copy-url="${escape(request.baseUrl)}" title="复制 URL" aria-label="复制 URL ${escape(request.baseUrl)}"><svg class="icon"><use href="#i-copy"/></svg></button></div><div class="request-metrics"><span class="token-readout ${request.status==='running'?'running':''}"><span class="token-value">${number(request.tokens)}</span><span class="token-unit">Token</span></span><span class="duration">${request.elapsed.toFixed(1)} s</span><span class="request-status" data-status="${request.status}">${statusMarkup(request)}</span></div></div><div class="request-bottom"><div class="model-flow" aria-label="请求模型到实际模型"><span class="requested-model">${escape(request.model)}</span><span class="model-arrow" aria-hidden="true">→</span><span class="actual-model">${escape(request.actualModel)}</span></div><span class="request-provider" title="${escape(request.provider)}">${escape(request.provider)}</span><span class="credential" title="${escape(request.keyName)}"><span class="meta-label">Key</span><span class="key-value">${escape(request.keyMasked)}</span></span><span class="retry-count ${request.retries?'has-retries':''}"><span class="meta-label">重试</span><span class="retry-value">${request.retries}</span><span class="meta-label">次</span></span><button class="copy-inline request-copy-id" data-copy-id="${escape(request.id)}" title="复制请求 ID：${escape(request.id)}" aria-label="复制请求 ${escape(request.id.slice(0,8))} 的 ID"><svg class="icon"><use href="#i-copy"/></svg></button><button class="request-detail-trigger" aria-label="查看请求上下文与重试记录" aria-haspopup="dialog" aria-controls="requestDetailDialog">详情<svg class="icon"><use href="#i-chevron"/></svg></button></div><p class="request-error"${request.error?'':' hidden'}>${escape(request.error||'')}</p></li>`;}
+  function requestMarkup(request){return `<li class="request-item" data-id="${escape(request.id)}"><div class="request-top"><div class="request-url-wrap"><span class="request-url">${escape(request.baseUrl)}</span><button class="copy-inline" data-copy-url="${escape(request.baseUrl)}" title="复制 URL" aria-label="复制 URL ${escape(request.baseUrl)}"><svg class="icon"><use href="#i-copy"/></svg></button></div><div class="request-metrics"><span class="token-readout ${request.status==='running'?'running':''}"><span class="token-value">${number(request.tokens)}</span><span class="token-unit">Token</span></span><span class="duration">${elapsedSeconds(request).toFixed(1)} s</span><span class="request-status" data-status="${request.status}">${statusMarkup(request)}</span></div></div><p class="request-message-preview">${escape(requestTitle(request))}</p><div class="request-bottom"><span class="request-origin"${request.sourceRequestId?'':' hidden'}>独立重发</span><div class="model-flow" aria-label="请求模型到实际模型"><span class="requested-model">${escape(request.model)}</span><span class="model-arrow" aria-hidden="true">→</span><span class="actual-model">${escape(request.actualModel)}</span></div><span class="request-route" title="${escape(request.routeName||'未知')}">请求线路：${escape(request.routeName||'未知')}</span><span class="request-provider" title="${escape(request.provider)}">${escape(request.provider)}</span><span class="credential" title="${escape(request.keyName)}"><span class="meta-label">Key</span><span class="key-value">${escape(request.keyMasked)}</span></span><span class="retry-count ${request.retries?'has-retries':''}"><span class="meta-label">重试</span><span class="retry-value">${request.retries}</span><span class="meta-label">次</span></span><button class="copy-inline request-copy-id" data-copy-id="${escape(request.id)}" title="复制请求 ID：${escape(request.id)}" aria-label="复制请求 ${escape(request.id.slice(0,8))} 的 ID"><svg class="icon"><use href="#i-copy"/></svg></button><button class="request-detail-trigger" aria-label="查看请求上下文与重试记录" aria-haspopup="dialog" aria-controls="requestDetailDialog">详情<svg class="icon"><use href="#i-chevron"/></svg></button></div><p class="request-error"${request.error?'':' hidden'}>${escape(request.error||'')}</p></li>`;}
   function updateRequestItem(item,request){
-    setDetailText(item.querySelector('.request-title'),requestTitle(request));item.querySelector('.request-title').title=requestTitle(request);
+    setDetailText(item.querySelector('.request-message-preview'),requestTitle(request));
+    setDetailText(item.querySelector('.request-route'),'请求线路：'+(request.routeName||'未知'));
+    item.querySelector('.request-route').title=request.routeName||'未知';
     item.querySelector('.request-origin').hidden=!request.sourceRequestId;
-    item.querySelector('.request-url').textContent=request.baseUrl;
+    setDetailText(item.querySelector('.request-url'),request.baseUrl);
     const urlCopy=item.querySelector('[data-copy-url]');urlCopy.dataset.copyUrl=request.baseUrl;urlCopy.setAttribute('aria-label',`复制 URL ${request.baseUrl}`);
-    item.querySelector('.requested-model').textContent=request.model;item.querySelector('.actual-model').textContent=request.actualModel;
-    item.querySelector('.request-provider').textContent=request.provider;item.querySelector('.request-provider').title=request.provider;
-    item.querySelector('.key-value').textContent=request.keyMasked;item.querySelector('.credential').title=request.keyName;
-    item.querySelector('.token-value').textContent=number(request.tokens);item.querySelector('.token-readout').classList.toggle('running',request.status==='running');
-    item.querySelector('.duration').textContent=`${request.elapsed.toFixed(1)} s`;
-    item.querySelector('.retry-value').textContent=request.retries;item.querySelector('.retry-count').classList.toggle('has-retries',request.retries>0);
+    setDetailText(item.querySelector('.requested-model'),request.model);setDetailText(item.querySelector('.actual-model'),request.actualModel);
+    setDetailText(item.querySelector('.request-provider'),request.provider);item.querySelector('.request-provider').title=request.provider;
+    setDetailText(item.querySelector('.key-value'),request.keyMasked);item.querySelector('.credential').title=request.keyName;
+    setDetailText(item.querySelector('.token-value'),number(request.tokens));item.querySelector('.token-readout').classList.toggle('running',request.status==='running');
+    setDetailText(item.querySelector('.duration'),`${elapsedSeconds(request).toFixed(1)} s`);
+    setDetailText(item.querySelector('.retry-value'),request.retries);item.querySelector('.retry-count').classList.toggle('has-retries',request.retries>0);
     const status=item.querySelector('.request-status');if(status.dataset.status!==request.status){status.innerHTML=statusMarkup(request);status.dataset.status=request.status;}
-    const error=item.querySelector('.request-error');error.hidden=!request.error;error.textContent=request.error||'';
+    const error=item.querySelector('.request-error');error.hidden=!request.error;setDetailText(error,request.error||'');
   }
-  function renderRequests(){
-    const visible=state.requests.filter(requestMatches);
+  function renderRequests(full=true){
+    const visible=state.requests.filter(requestMatches),groupOrder=new Map();
+    for(const request of visible){
+      const key=messageGroupKey(request),rank=groupOrder.get(key)||{running:false,updated:0,newestRunning:null};
+      if(request.status==='running'){
+        rank.running=true;
+        if(!rank.newestRunning||compareRequestStart(request,rank.newestRunning)<0)rank.newestRunning=request;
+      }
+      rank.updated=Math.max(rank.updated,requestOrder.get(request)||0);groupOrder.set(key,rank);
+    }
+    visible.sort((a,b)=>{
+      const keyA=messageGroupKey(a),keyB=messageGroupKey(b);
+      if(keyA!==keyB){
+        const rankA=groupOrder.get(keyA),rankB=groupOrder.get(keyB);
+        if(state.filter==='all'&&rankA.running!==rankB.running)return rankA.running?-1:1;
+        if(rankA.running&&rankB.running)return compareRequestStart(rankA.newestRunning,rankB.newestRunning);
+        return rankB.updated-rankA.updated;
+      }
+      if(state.filter==='all'&&(a.status==='running')!==(b.status==='running'))return a.status==='running'?-1:1;
+      if(a.status==='running'&&b.status==='running')return compareRequestStart(a,b);
+      return (requestOrder.get(b)||0)-(requestOrder.get(a)||0);
+    });
     const rows=$('requestRows');
-    const existing=new Map([...rows.children].map(item=>[item.dataset.id,item]));
-    const wanted=new Set(visible.map(request=>request.id));
-    for(const [id,item] of existing)if(!wanted.has(id))item.remove();
-    visible.forEach((request,index)=>{
-      const item=existing.get(request.id);
-      if(!item || !item.isConnected){const template=document.createElement('template');template.innerHTML=requestMarkup(request);rows.insertBefore(template.content,rows.children[index]||null);}
-      else updateRequestItem(item,request);
+    renderGroupedRows(rows,visible,requestGroups,request=>request,'request-item',requestMarkup,(item,request,created)=>{
+      if(!created&&(full||dirtyRequests.has(request.id)))updateRequestItem(item,request);
     });
     $('requestEmpty').hidden=visible.length>0;
-    const running=state.requests.filter(request=>request.status==='running').length;
-    $('countAll').textContent=state.requests.length;$('countRunning').textContent=running;
-    $('countCompleted').textContent=state.requests.filter(request=>request.status==='completed').length;
-    $('countFailed').textContent=state.requests.filter(request=>request.status==='failed'||request.status==='interrupted').length;
-    $('navCount').textContent=running;$('activeSummary').textContent=running;
-    renderRequestDetail();
+    renderCounts();
     document.querySelectorAll('[data-filter]').forEach(button=>{const active=button.dataset.filter===state.filter;button.classList.toggle('active',active);button.setAttribute('aria-pressed',String(active));});
     const updated=new Date(state.updatedAt);$('requestFoot').textContent=`更新于 ${updated.toLocaleTimeString('zh-CN',{hour12:false})}.${String(updated.getMilliseconds()).padStart(3,'0')}`;
   }
+  function renderCounts(){
+    const running=state.requests.filter(request=>request.status==='running').length;
+    setDetailText($('countAll'),state.requests.length);setDetailText($('countRunning'),running);
+    setDetailText($('countCompleted'),state.requests.filter(request=>request.status==='completed').length);
+    setDetailText($('countFailed'),state.requests.filter(request=>request.status==='failed'||request.status==='interrupted').length);
+    setDetailText($('navCount'),running);setDetailText($('activeSummary'),running);
+  }
   function renderClocks(){
+    if(document.hidden)return;
+    const now=performance.now();
     if(state.service==='running')state.uptime=uptimeBase+(performance.now()-uptimeAnchor)/1000;
     const hours=Math.floor(state.uptime/3600),minutes=Math.floor(state.uptime%3600/60),seconds=Math.floor(state.uptime%60);
-    $('uptime').textContent=state.service!=='running'?'—':[hours,minutes,seconds].map(n=>String(n).padStart(2,'0')).join(':');
+    const detailOpen=$('requestDetailDialog').open;
+    if(!detailOpen)$('uptime').textContent=state.service!=='running'?'—':[hours,minutes,seconds].map(n=>String(n).padStart(2,'0')).join(':');
+    if(!detailOpen&&activePage==='requests')for(const item of $('requestRows').querySelectorAll('.request-item')){
+      const request=item._request;
+      if(request?.status==='running')setDetailText(item.querySelector('.duration'),elapsedSeconds(request,true,now).toFixed(1)+' s');
+    }
+    if($('requestDetailDialog').open&&detailView.request&&!detailView.archive){
+      const request=detailView.request;
+      if(request.status==='running')setDetailText($('detailElapsed'),elapsedSeconds(request,true,now).toFixed(1)+' s');
+      if(request.status==='running'&&detailView.tab==='attempts')for(const row of $('attemptList').children){
+        if(row._attempt?.status==='running')setDetailText(row.querySelector('.attempt-elapsed'),elapsedSeconds(row._attempt,true,now).toFixed(1)+' s');
+      }
+    }
   }
   function renderService(){
     const running=state.service==='running',stopped=state.service==='stopped',busy=!running&&!stopped;
@@ -341,7 +499,8 @@
     $('startService').title=running?'服务正在运行，已防止重复启动':busy?'正在切换服务状态，请稍候':'启动本地 AI 代理服务';
     $('requestLive').innerHTML=running?'<span class="dot"></span>实时':'<span class="dot" style="background:#b9b3c5"></span>已暂停';
     $('requestFeedState').textContent=running?'实时更新':'已暂停';
-    if(detailView.tab==='edit'&&detailView.draft)renderReplaySummary();
+    $('copyAddress').firstChild.textContent=serviceInfo.listenAddress;
+    document.querySelectorAll('.admin-link,a[href$="/admin"]').forEach(link=>link.href=serviceInfo.address+'/admin');
   }
   async function control(method){try{await Native.call(method);}catch(error){toast(error.message);}}
   function start(){return control('start');}
@@ -359,6 +518,7 @@
   function navigate(target,options={}){
     const names={overview:'服务状态',requests:'请求监控',logs:'服务日志',historyPage:'历史请求'};
     if(!Object.hasOwn(names,target))target='overview';
+    activePage=target;
     document.querySelectorAll('.page').forEach(page=>{page.hidden=page.id!==target;});
     document.querySelectorAll('[data-nav]').forEach(button=>{
       const active=button.dataset.nav===target;
@@ -369,6 +529,8 @@
     if(location.hash!==route)history[options.replace?'replaceState':'pushState'](null,'',route);
     document.title=names[target]+' · AI Proxy';
     $(target).scrollTop=0;
+    if(target==='requests'){renderRequests();requestListDirty=false;dirtyRequests.clear();}
+    if(target==='logs'){renderLogs();logsDirty=false;}
     if(target==='logs'&&!state.paused)$('logConsole').scrollTop=$('logConsole').scrollHeight;
     if(target==='historyPage'&&historyState.ready)refreshHistory();
     if(options.focus!==false)$(target).querySelector('h1').focus({preventScroll:true});
@@ -381,6 +543,7 @@
   document.querySelectorAll('[data-filter]').forEach(button=>button.addEventListener('click',()=>{state.filter=button.dataset.filter;renderRequests();}));
   $('requestSearch').addEventListener('input',event=>{state.query=event.target.value.trim().toLowerCase();renderRequests();});
   $('requestRows').addEventListener('click',event=>{
+    if(toggleRequestGroup(event,requestGroups,renderRequests))return;
     const copyButton=event.target.closest('[data-copy-url], [data-copy-id]');
     if(copyButton){if(copyButton.hasAttribute('data-copy-url'))copy(copyButton.dataset.copyUrl,'URL 已复制');else copy(copyButton.dataset.copyId,'请求 ID 已复制');return;}
     if(!event.target.closest('.request-detail-trigger')&&window.getSelection()?.toString())return;
@@ -388,7 +551,7 @@
     if(item)openRequestDetail(item.dataset.id,item.querySelector('.request-detail-trigger'));
   });
   $('closeRequestDetail').addEventListener('click',closeRequestDetail);
-  $('requestDetailDialog').addEventListener('close',()=>{document.body.append($('toast'));const opener=detailView.opener;detailView.request=null;detailView.opener=null;detailView.archive=null;detailView.draft=null;if(opener?.isConnected&&opener.getClientRects().length)opener.focus({preventScroll:true});else if(!$('historyPage').hidden)$('historySearch').focus({preventScroll:true});else if(!$('requests').hidden)$('requestSearch').focus({preventScroll:true});});
+  $('requestDetailDialog').addEventListener('close',()=>{document.body.append($('toast'));const opener=detailView.opener;detailView.request=null;detailView.opener=null;detailView.archive=null;detailView.draft=null;detailFields.clear();detailDirty=false;scheduleRender();renderClocks();if(opener?.isConnected&&opener.getClientRects().length)opener.focus({preventScroll:true});else if(!$('historyPage').hidden)$('historySearch').focus({preventScroll:true});else if(!$('requests').hidden)$('requestSearch').focus({preventScroll:true});});
   document.querySelectorAll('[data-detail-tab]').forEach(button=>{
     button.addEventListener('click',()=>selectDetailTab(button.dataset.detailTab));
     button.addEventListener('keydown',event=>{
@@ -403,7 +566,9 @@
     const copyButton=event.target.closest('[data-copy-message]');
     if(copyButton){const message=request.messages[Number(copyButton.dataset.copyMessage)];if(message)copy(message.content,'消息已复制');return;}
     const toggle=event.target.closest('[data-message-toggle]');if(!toggle)return;
-    const expanded=toggle.getAttribute('aria-expanded')!=='true';toggle.setAttribute('aria-expanded',String(expanded));$(toggle.getAttribute('aria-controls')).hidden=!expanded;
+    const expanded=toggle.getAttribute('aria-expanded')!=='true',content=$(toggle.getAttribute('aria-controls'));
+    if(expanded&&!content.textContent)content.textContent=request.messages[Number(toggle.dataset.messageToggle)].content;
+    toggle.setAttribute('aria-expanded',String(expanded));content.hidden=!expanded;
   });
   $('copyDetailId').addEventListener('click',()=>{if(detailView.request)copy(detailView.request.id,'请求 ID 已复制');});
   $('copyRequestDetail').addEventListener('click',copyRequestDetail);
@@ -417,7 +582,7 @@
     const id=Number(editor.dataset.replayEditor);ServiceManagerReplay.edit(draft,id,editor.value);
     const row=editor.closest('.replay-message'),item=draft.items.find(item=>item.id===id),edited=item.message.content!==item.original;
     row.dataset.edited=String(edited);row.querySelector('.replay-edited').hidden=!edited;
-    row.querySelector('.replay-message-preview').textContent=editor.value.trim().replace(/\s+/g,' ')||'（空消息）';
+    row.querySelector('.replay-message-preview').textContent=editor.value.slice(0,160).trim().replace(/\s+/g,' ')||'（空消息）';
     row.querySelector('[data-replay-size]').textContent=number(editor.value.length);renderReplaySummary();
   });
   $('replayMessages').addEventListener('click',event=>{
@@ -427,7 +592,9 @@
     const toggle=event.target.closest('[data-replay-toggle]');if(!toggle)return;
     const id=Number(toggle.dataset.replayToggle),expanded=toggle.getAttribute('aria-expanded')!=='true';
     if(expanded)draft.expanded.add(id);else draft.expanded.delete(id);
-    toggle.setAttribute('aria-expanded',String(expanded));$(toggle.getAttribute('aria-controls')).hidden=!expanded;
+    const editor=$(toggle.getAttribute('aria-controls'));
+    if(expanded&&!editor.firstChild)editor.innerHTML=replayEditorMarkup(draft.items.find(item=>item.id===id),draft);
+    toggle.setAttribute('aria-expanded',String(expanded));editor.hidden=!expanded;
   });
   $('copyOptions').addEventListener('change',()=>{applyMessageCategories();if(detailView.tab==='edit')renderReplaySummary();else updateCopySelection();});
   $('selectAllCopyCategories').addEventListener('click',()=>{document.querySelectorAll('[data-message-category]').forEach(input=>{input.checked=true;});applyMessageCategories();if(detailView.tab==='edit')renderReplaySummary();else updateCopySelection();});
@@ -436,11 +603,12 @@
   $('historyRetentionUnit').addEventListener('change',()=>{$('historyRetentionValue').max=$('historyRetentionUnit').value==='hours'?8760:365;});
   $('historySearch').addEventListener('input',event=>{historyState.query=event.target.value.trim().toLowerCase();renderHistory();});
   $('historyRows').addEventListener('click',event=>{
+    if(toggleRequestGroup(event,historyGroups,renderHistory))return;
     const button=event.target.closest('.history-open');if(!button)return;
     const record=historyState.records.find(item=>item.id===button.closest('.history-item').dataset.id);
     if(record)openRequestDetail(record.id,button,record);
   });
-  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&historyState.ready)refreshHistory();});
+  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){scheduleRender();renderClocks();if(historyState.ready&&activePage==='historyPage')refreshHistory();}});
   $('pauseLogs').addEventListener('click',()=>{state.paused=!state.paused;state.unread=0;renderLogs();});$('jumpToLatest').addEventListener('click',()=>{state.paused=false;state.unread=0;renderLogs();});
   $('errorOnly').addEventListener('click',()=>{state.errorsOnly=!state.errorsOnly;state.unread=0;renderLogs();});
   $('copyLogs').addEventListener('click',()=>{const logs=state.logs.filter(log=>!state.errorsOnly||log.level==='ERROR');copy(logs.map(log=>`${log.time} [${log.level}] ${log.message}`).join('\n'),`已复制 ${logs.length} 条${state.errorsOnly?'错误':''}日志`);});
@@ -449,27 +617,35 @@
   document.querySelectorAll('[data-nav]').forEach(button=>button.addEventListener('click',()=>navigate(button.dataset.nav)));
   let pendingDetailId=null,historyRefreshTimer=null;
   function applyService(info){
+    const previous=state.service;
     serviceInfo=info;state.service=info.service;state.uptime=info.uptime;state.pid=info.pid;
-    uptimeBase=state.uptime;uptimeAnchor=performance.now();renderService();
-    $('copyAddress').firstChild.textContent=info.listenAddress;
-    document.querySelectorAll('.admin-link,a[href$="/admin"]').forEach(link=>link.href=info.address+'/admin');
+    uptimeBase=state.uptime;uptimeAnchor=performance.now();serviceDirty=true;scheduleRender();
+    if(previous!==state.service&&$('requestDetailDialog').open&&detailView.tab==='edit'&&detailView.draft)renderReplaySummary();
   }
   function applyRecord(record){
     let request=state.requests.find(item=>item.id===record.id);
-    if(request)Object.assign(request,record);else{request=record;state.requests.unshift(request);}
-    state.updatedAt=Date.now();renderRequests();
+    const {responseAppend,...fields}=record;
+    if(request)Object.assign(request,fields);else{request=fields;state.requests.unshift(request);requestListDirty=true;}
+    if(responseAppend)request.response=(request.response||'')+responseAppend;
+    markRequestUpdate(request);
+    state.updatedAt=Date.now();dirtyRequests.add(request.id);countsDirty=true;
+    if(detailView.request===request){detailDirty=true;for(const key of Object.keys(record))detailFields.add(key==='responseAppend'?'response':key);}
+    scheduleRender();
     if(pendingDetailId===record.id){pendingDetailId=null;openRequestDetail(record.id,null);}
   }
   Native.on(event=>{
     if(event.type==='service')applyService(event.data);
-    else if(event.type==='request')applyRecord(event.data);
+    else if(event.type==='request'||event.type==='request-update')applyRecord(event.data);
     else if(event.type==='evict'){
-      state.requests=state.requests.filter(item=>!event.data.includes(item.id));renderRequests();
+      state.requests=state.requests.filter(item=>!event.data.includes(item.id));
+      for(const id of event.data)replayDrafts.delete(id);
+      requestListDirty=true;countsDirty=true;scheduleRender();
     }else if(event.type==='log'){
       state.logs.push(event.data);if(state.logs.length>2000)state.logs.shift();
-      if(state.paused&&(!state.errorsOnly||event.data.level==='ERROR'))state.unread++;renderLogs();
+      if(state.paused&&(!state.errorsOnly||event.data.level==='ERROR'))state.unread++;
+      logsDirty=true;scheduleRender();
     }else if(event.type==='history-changed'&&!historyRefreshTimer){
-      historyRefreshTimer=setTimeout(()=>{historyRefreshTimer=null;refreshHistory();},500);
+      if(activePage==='historyPage')historyRefreshTimer=setTimeout(()=>{historyRefreshTimer=null;refreshHistory();},500);
     }
   });
   document.querySelectorAll('a[href$="/admin"]').forEach(link=>link.addEventListener('click',event=>{event.preventDefault();control('openAdmin');}));
@@ -479,7 +655,8 @@
   navigate(location.hash.slice(1)||'overview',{replace:true,focus:false});
   Native.call('snapshot').then(snapshot=>{
     applyService(snapshot.service);state.requests=snapshot.requests;state.logs=snapshot.logs;
-    $('traySetting').checked=snapshot.trayEnabled;renderRequests();renderLogs();
+    state.requests.slice().reverse().forEach(markRequestUpdate);
+    $('traySetting').checked=snapshot.trayEnabled;requestListDirty=true;countsDirty=true;logsDirty=true;scheduleRender();
   }).catch(error=>toast(error.message));
   queueHistoryWork(async()=>{try{applyHistoryResult(await ServiceManagerHistory.load(),true);}catch(error){historyFailure(error);}});
   setInterval(renderClocks,1000);

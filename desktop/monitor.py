@@ -2,7 +2,6 @@
 import asyncio
 import codecs
 from contextvars import ContextVar
-from copy import deepcopy
 from datetime import datetime
 import json
 import time
@@ -10,6 +9,7 @@ import uuid
 import httpx
 
 from desktop.payloads import display_messages
+from desktop.events import RequestPublisher
 
 current_record = ContextVar('desktop_request', default=None)
 current_upstream = ContextVar('desktop_upstream', default=None)
@@ -110,8 +110,8 @@ class RequestMonitor:
         replay_token = headers.get(b'x-desktop-replay', b'').decode('ascii', 'ignore')
         lineage = self.replay_sources.pop(replay_token, {})
         record = {'id': uuid.uuid4().hex, 'path': path, 'model': '—', 'actualModel': '—', 'baseUrl': '等待上游连接',
-                  'provider': '—', 'keyName': '', 'keyMasked': '—', 'tokens': 0, 'elapsed': 0, 'retries': 0,
-                  'status': 'running', 'time': datetime.now().strftime('%H:%M:%S'), 'messages': [], 'response': '',
+                  'provider': '—', 'keyName': '', 'keyMasked': '—', 'routeName': '等待连接', 'tokens': 0, 'elapsed': 0, 'retries': 0,
+                  'status': 'running', 'time': datetime.now().strftime('%H:%M:%S'), 'startedAt': time.time() * 1000, 'messages': [], 'response': '',
                   'attempts': [], 'error': '', 'replayable': False, **lineage}
         record['protocolHeaders'] = {name: headers[name.encode()].decode('latin-1') for name in PROTOCOL_HEADERS if name.encode() in headers}
         scope.setdefault('state', {})['audit_request_id'] = record['id']
@@ -123,6 +123,7 @@ class RequestMonitor:
         status = 500
         disconnected = False
         last_emit = 0
+        publisher = RequestPublisher()
 
         def publish(force=False):
             nonlocal last_emit
@@ -134,9 +135,9 @@ class RequestMonitor:
             record['replayable'] = bool(record.get('rawBody') and record['accessKeyId'] != 'unauthenticated' and path in ('/v1/messages', '/v1/responses', '/v1/chat/completions'))
             if force or now - last_emit >= .05:
                 last_emit = now
-                snapshot = {key: value for key, value in record.items() if not key.startswith('_')}
-                snapshot['attempts'] = [{key: value for key, value in item.items() if not key.startswith('_')} for item in record['attempts']]
-                self.emit({'type': 'request', 'data': deepcopy(snapshot)})
+                event = publisher.update(record)
+                if event:
+                    self.emit(event)
 
         async def observed_receive():
             nonlocal disconnected
@@ -237,11 +238,13 @@ def upstream_hooks(provider_loader):
                     key_name = entry.get('name') or entry.get('remark') or ''
                     break
         base_url = context.get('base_url') or base_url
-        record.update(provider=provider, baseUrl=base_url, actualModel=str(payload.get('model', record['model'])), keyName=key_name, keyMasked=mask_key(key))
+        route = record.get('_scope', {}).get('state', {}).get('proxy_route')
+        route_name = route.name if route is not None else '直连'
+        record.update(provider=provider, baseUrl=base_url, actualModel=str(payload.get('model', record['model'])), keyName=key_name, keyMasked=mask_key(key), routeName=route_name)
         attempt_id = uuid.uuid4().hex
         request.extensions['desktop_attempt_id'] = attempt_id
-        record['attempts'].append({'id': attempt_id, 'time': datetime.now().strftime('%H:%M:%S'),
-                                   **{field: record[field] for field in ('provider', 'baseUrl', 'actualModel', 'keyName', 'keyMasked')},
+        record['attempts'].append({'id': attempt_id, 'time': datetime.now().strftime('%H:%M:%S'), 'startedAt': time.time() * 1000,
+                                   **{field: record[field] for field in ('provider', 'baseUrl', 'actualModel', 'keyName', 'keyMasked', 'routeName')},
                                    'providerId': context.get('provider_id', ''), 'slot': context.get('slot'),
                                    'status': 'running', 'elapsed': 0, 'reason': '正在连接上游。', '_started': time.perf_counter(), '_task': task_id})
         record['retries'] = max(0, len(record['attempts']) - 1)
