@@ -1,0 +1,302 @@
+"""Qt process supervisor and bounded in-memory live request feed."""
+from collections import OrderedDict
+import json
+from pathlib import Path
+import socket
+import sys
+import time
+import uuid
+
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, QUrl, Signal
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkRequest
+
+from desktop.store import HistoryStore, milliseconds
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def public_record(record):
+    return {key: value for key, value in record.items() if key not in ('rawBody', 'accessKeyId')}
+
+
+def public_history(result):
+    return {**result, 'records': [{**item, 'snapshot': public_record(item['snapshot'])} for item in result['records']]}
+
+
+class ServiceController(QObject):
+    event = Signal(str)
+    command_result = Signal(str, str, str)
+    stopped = Signal()
+
+    def __init__(self, data_dir, host=None, port=None, service_data_dir=None):
+        super().__init__()
+        from core.config import HOST, PORT
+        self.host, self.port = host or HOST, port or PORT
+        connect_host = '127.0.0.1' if self.host == '0.0.0.0' else '::1' if self.host == '::' else self.host
+        self.address = f"http://{'[' + connect_host + ']' if ':' in connect_host else connect_host}:{self.port}"
+        self.listen_address = f"{'[' + self.host + ']' if ':' in self.host else self.host}:{self.port}"
+        self.service_data_dir = service_data_dir
+        self.store = HistoryStore(Path(data_dir) / 'history.db')
+        self.records = OrderedDict()
+        self.logs = []
+        self.tracked = {}
+        self.saved_at = {}
+        self.history_enabled = self.store.load()['config']['enabled']
+        self.service = 'stopped'
+        self.error = ''
+        self.healthy = False
+        self.started_at = None
+        self.restart_pending = False
+        self.pending_commands = set()
+        self.process = QProcess(self)
+        self.process.setWorkingDirectory(str(ROOT))
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert('PYTHONUNBUFFERED', '1')
+        env.insert('PYTHONIOENCODING', 'utf-8')
+        self.process.setProcessEnvironment(env)
+        self.process.readyReadStandardOutput.connect(self.read_output)
+        self.process.readyReadStandardError.connect(self.read_error)
+        self.process.finished.connect(self.finished)
+        self.process.errorOccurred.connect(self.process_error)
+        self.stderr_buffer = b''
+        self.network = QNetworkAccessManager(self)
+        self.network.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        self.health_pending = False
+        self.health_timer = QTimer(self)
+        self.health_timer.setInterval(2000)
+        self.health_timer.timeout.connect(self.check_health)
+        self.health_timer.start()
+        self.kill_timer = QTimer(self)
+        self.kill_timer.setSingleShot(True)
+        self.kill_timer.timeout.connect(self.force_stop)
+        self.start_timer = QTimer(self)
+        self.start_timer.setSingleShot(True)
+        self.start_timer.timeout.connect(self.start_timeout)
+        self.expiry_timer = QTimer(self)
+        self.expiry_timer.setInterval(60000)
+        self.expiry_timer.timeout.connect(self.expire_history)
+        self.expiry_timer.start()
+
+    def send_event(self, kind, data):
+        self.event.emit(json.dumps({'type': kind, 'data': data}, ensure_ascii=False))
+
+    def status(self):
+        return {'service': self.service, 'healthy': self.healthy, 'address': self.address,
+                'listenAddress': self.listen_address, 'pid': int(self.process.processId()) or None,
+                'uptime': max(0, int(time.monotonic() - self.started_at)) if self.started_at else 0,
+                'error': self.error, 'owned': self.process.state() != QProcess.ProcessState.NotRunning}
+
+    def publish_status(self):
+        self.send_event('service', self.status())
+
+    def log(self, level, message):
+        entry = {'time': time.strftime('%H:%M:%S'), 'level': level, 'message': message}
+        self.add_log(entry)
+
+    def add_log(self, entry):
+        self.logs.append(entry)
+        self.logs = self.logs[-2000:]
+        self.send_event('log', entry)
+
+    def port_available(self):
+        family = socket.AF_INET6 if ':' in self.host else socket.AF_INET
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                probe.bind((self.host, self.port))
+            return True
+        except OSError:
+            return False
+
+    def start(self):
+        if self.process.state() != QProcess.ProcessState.NotRunning or self.service in ('starting', 'stopping', 'restarting'):
+            raise ValueError('服务正在运行或切换状态，已阻止重复启动。')
+        if not self.port_available():
+            self.service = 'external'
+            self.error = f'端口 {self.port} 已被其他进程占用。请先关闭该进程，再启动服务。'
+            self.publish_status()
+            raise ValueError(self.error)
+        self.service, self.error, self.healthy = 'starting', '', False
+        self.started_at = None
+        executable = Path(sys.executable)
+        if executable.name.lower() == 'pythonw.exe':
+            executable = executable.with_name('python.exe')
+        args = ['-u', '-m', 'desktop.worker', '--host', self.host, '--port', str(self.port)]
+        if self.service_data_dir:
+            args += ['--service-data-dir', str(self.service_data_dir)]
+        self.process.start(str(executable), args)
+        self.start_timer.start(30000)
+        self.publish_status()
+
+    def stop(self, restart=False):
+        if self.process.state() == QProcess.ProcessState.NotRunning:
+            if restart:
+                self.start()
+            return
+        if self.service in ('stopping', 'restarting'):
+            return
+        self.restart_pending = restart
+        self.service = 'restarting' if restart else 'stopping'
+        self.start_timer.stop()
+        self.process.write(b'{"command":"stop"}\n')
+        self.kill_timer.start(8000)
+        self.publish_status()
+
+    def force_stop(self):
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            self.log('WARN', '服务未在 8 秒内退出，正在结束由管理器启动的进程。')
+            self.process.kill()
+
+    def start_timeout(self):
+        if self.service == 'starting':
+            self.error = '服务启动超过 30 秒，请查看服务日志。'
+            self.stop()
+
+    def read_output(self):
+        while self.process.canReadLine():
+            raw = bytes(self.process.readLine())
+            try:
+                event = json.loads(raw)
+                kind = event['type']
+                if kind == 'ready':
+                    if self.service != 'starting':
+                        continue
+                    self.start_timer.stop()
+                    self.service = 'running'
+                    self.started_at = time.monotonic()
+                    self.check_health()
+                    self.publish_status()
+                elif kind == 'request':
+                    self.receive_record(event['data'])
+                elif kind == 'log':
+                    self.add_log(event['data'])
+                elif kind == 'fatal':
+                    self.error = event.get('error', '服务异常退出。')
+                    self.log('ERROR', self.error)
+                elif kind == 'result':
+                    self.pending_commands.discard(event['id'])
+                    self.command_result.emit(event['id'], json.dumps(event.get('data')), event.get('error', ''))
+            except (ValueError, KeyError, TypeError) as exc:
+                self.log('ERROR', f'读取服务事件失败：{type(exc).__name__}')
+
+    def read_error(self):
+        self.stderr_buffer += bytes(self.process.readAllStandardError())
+        while b'\n' in self.stderr_buffer:
+            line, self.stderr_buffer = self.stderr_buffer.split(b'\n', 1)
+            if line.strip():
+                self.log('ERROR', line.decode('utf-8', 'replace'))
+
+    def process_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.start_timer.stop()
+            self.service, self.error = 'stopped', self.process.errorString()
+            self.publish_status()
+            self.stopped.emit()
+
+    def receive_record(self, record):
+        request_id = record['id']
+        new = request_id not in self.records
+        self.records[request_id] = record
+        if new and self.history_enabled:
+            self.tracked[request_id] = milliseconds()
+        if request_id in self.tracked and (new or record['status'] != 'running' or time.monotonic() - self.saved_at.get(request_id, 0) >= .5):
+            try:
+                self.store.capture(record, captured_at=self.tracked[request_id])
+                self.saved_at[request_id] = time.monotonic()
+                if record['status'] != 'running':
+                    self.send_event('history-changed', None)
+            except Exception as exc:
+                self.log('ERROR', f'保存历史请求失败：{exc}')
+        evicted = []
+        for key, value in list(self.records.items()):
+            if len(self.records) <= 200:
+                break
+            if value['status'] != 'running':
+                del self.records[key]
+                evicted.append(key)
+                self.tracked.pop(key, None)
+                self.saved_at.pop(key, None)
+        self.send_event('request', public_record(record))
+        if evicted:
+            self.send_event('evict', evicted)
+
+    def finished(self, exit_code, exit_status):
+        self.read_output()
+        self.read_error()
+        self.kill_timer.stop()
+        self.start_timer.stop()
+        expected = self.service in ('stopping', 'restarting')
+        self.service, self.healthy, self.started_at = 'stopped', False, None
+        if exit_code and not expected:
+            self.error = self.error or f'服务退出，退出码 {exit_code}。请查看服务日志。'
+        for request_id, record in list(self.records.items()):
+            if record['status'] == 'running':
+                record.update(status='interrupted', error='服务已停止，当前请求已中断。')
+                self.receive_record(record)
+        for request_id in self.pending_commands:
+            self.command_result.emit(request_id, 'null', '服务已停止。')
+        self.pending_commands.clear()
+        self.publish_status()
+        if self.restart_pending:
+            self.restart_pending = False
+            QTimer.singleShot(0, self.start_after_restart)
+        else:
+            self.stopped.emit()
+
+    def start_after_restart(self):
+        try:
+            self.start()
+        except ValueError as exc:
+            self.log('ERROR', str(exc))
+            self.stopped.emit()
+
+    def check_health(self):
+        if self.health_pending:
+            return
+        self.health_pending = True
+        request = QNetworkRequest(QUrl(self.address + '/health'))
+        request.setTransferTimeout(1500)
+        reply = self.network.get(request)
+
+        def completed():
+            self.health_pending = False
+            try:
+                self.healthy = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute) == 200 and json.loads(bytes(reply.readAll())) == {'status': 'ok'}
+            except (ValueError, TypeError):
+                self.healthy = False
+            reply.deleteLater()
+            if self.process.state() == QProcess.ProcessState.NotRunning:
+                available = self.port_available()
+                self.service = 'stopped' if available else 'external'
+                if not available:
+                    self.error = f'端口 {self.port} 已被其他进程占用；此进程不由管理器控制。'
+                elif self.error.startswith('端口 '):
+                    self.error = ''
+            self.publish_status()
+        reply.finished.connect(completed)
+
+    def expire_history(self):
+        try:
+            self.store.load()
+            self.send_event('history-changed', None)
+        except Exception as exc:
+            self.log('ERROR', f'清理过期请求失败：{exc}')
+
+    def configure_history(self, config):
+        result = self.store.configure(config)
+        self.history_enabled = result['config']['enabled']
+        if not self.history_enabled:
+            self.tracked.clear()
+        return public_history(result)
+
+    def replay(self, command_id, payload):
+        if self.service != 'running':
+            raise ValueError('请先启动服务。')
+        source_id = payload.get('sourceId')
+        source = self.records.get(source_id) or self.store.find(source_id)
+        if not source:
+            raise ValueError('原请求已不在实时列表或历史保留期限内。')
+        command = {'command': 'replay', 'id': command_id, 'source': source, 'messages': payload.get('messages')}
+        self.pending_commands.add(command_id)
+        self.process.write((json.dumps(command, ensure_ascii=False) + '\n').encode('utf-8'))

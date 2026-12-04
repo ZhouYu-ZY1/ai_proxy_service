@@ -1,0 +1,50 @@
+.detail-footer-actions{display:flex;align-items:center;gap:9px;flex-shrink:0}
+.copy-options>.category-help{font-size:11px;color:#a6b2c4}
+.request-heading{display:flex;align-items:center;gap:12px;min-width:0}
+.request-heading .request-title{flex:1}
+.request-origin{flex-shrink:0;padding:2px 7px;border-radius:4px;background:#f1f5fc;color:#7d94b8;font-size:11px;font-weight:400;white-space:nowrap}
+.detail-lineage{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:8px 0 0;font-size:12px;color:#93a1b6}
+.detail-lineage button{padding:0;border:0;background:none;color:#6d8dc5;font-size:12px;max-width:480px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.detail-lineage button:hover{color:var(--accent)}
+.request-detail-dialog[data-view=edit] .detail-summary{display:none}
+.request-detail-dialog[data-view=edit] .detail-id-line:before{content:"原请求";color:#9ba6b6}
+.request-detail-dialog[data-view=edit] .detail-id-line>span{display:none}
+.request-detail-dialog[data-view=edit] #detailStatus{display:none}
+.replay-intro{display:flex;align-items:flex-start;gap:12px;padding:16px 18px;border:1px solid #dfe8f8;border-radius:8px;background:#f4f7fd;margin-bottom:23px}
+.replay-intro>.icon{width:19px;height:19px;color:#7898d1;margin-top:3px}
+.replay-intro strong{display:block;font-size:16px;font-weight:550;color:#4a6999}
+.replay-intro p{margin:4px 0 0;font-size:14px;line-height:1.8;color:#8b9eb9}
+.replay-toolbar{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:14px}
+.replay-toolbar>div{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.replay-toolbar strong{font-size:16px;font-weight:550;color:#556e91}
+.replay-count{font-size:13px;color:#98a8bf}
+.replay-reset{font-size:13px;padding:0;color:#8ca1c1}
+.replay-reset:disabled{color:#b9c4d4;cursor:default}
+.replay-deleted{display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px dashed #dce5f1;border-radius:7px;padding:10px 14px;margin-bottom:12px;background:#fff;color:#8d9eb7;font-size:13px}
+.replay-deleted button{padding:0;border:0;background:none;color:#6486be;font:inherit;white-space:nowrap}
+.replay-messages{display:grid;gap:12px}
+.replay-message{border:1px solid #e1e8f2;border-radius:8px;background:#fff;overflow:hidden}
+.replay-message[data-edited=true]{border-color:#c5d6f1}
+.replay-message-header{display:flex;align-items:center;gap:12px;padding:13px 16px}
+.replay-message-toggle{display:flex;align-items:center;gap:10px;flex:1;min-width:0;padding:0;border:0;background:none;text-align:left}
+.replay-message-toggle>.icon{width:14px;height:14px;color:#a5b2c5;transition:transform .15s}
+.replay-message-toggle[aria-expanded=true]>.icon{transform:rotate(90deg)}
+.replay-message-label{font-size:15px;color:#7186a5;white-space:nowrap}
+.replay-message-preview{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;font-size:13px;color:#a2afc1}
+.replay-edited{font-size:11px;white-space:nowrap;color:#7b9bca}
+.replay-delete{display:flex;align-items:center;gap:5px;padding:4px 0 4px 6px;border:0;background:none;color:#b39ba5;font-size:13px;white-space:nowrap}
+.replay-delete>.icon{width:15px;height:15px}
+.replay-delete:hover{color:#bd677b}
+.replay-editor-wrap{padding:0 16px 16px 40px}
+.replay-editor{display:block;width:100%;min-height:126px;max-height:330px;resize:vertical;border:1px solid #e2e9f3;border-radius:6px;padding:12px 14px;font:16px/1.85 var(--sans);color:#4e6588;background:#fcfdff;outline:none;scrollbar-width:thin;overflow-wrap:anywhere}
+.replay-editor:focus{border-color:#9fbbea;box-shadow:0 0 0 3px #3567df0b;background:#fff}
+.replay-message[data-role=tool] .replay-editor{font-family:var(--mono);font-size:14px}
+.replay-editor-note{margin:8px 0 0;font-size:12px;color:#a3afc0}
+.replay-empty{padding:30px 20px;border:1px dashed #dce5f1;border-radius:8px;text-align:center;color:#96a7be;font-size:15px;background:#fff}
+.replay-validation{margin:15px 0 0;color:#ba798a;font-size:13px;line-height:1.8}
+.replay-note{margin:18px 0 0;color:#a3afc1;font-size:12px;line-height:1.9}
+.request-detail-dialog[data-view=edit] .detail-footer-note{font-size:13px;color:#8e9fb8}
+.request-detail-dialog[data-view=edit] .detail-footer .btn{height:40px;font-size:14px;padding:0 15px}
+@media(max-width:760px){.detail-lineage button{max-width:330px}.replay-intro{padding:14px 16px}.replay-editor-wrap{padding-left:16px}.replay-message-preview{max-width:260px}}
+@media(max-width:520px){.copy-options>.category-help{width:auto;font-size:11px}.request-detail-dialog[data-view=edit] .detail-footer{flex-wrap:wrap}.request-detail-dialog[data-view=edit] .detail-footer-actions{width:100%;justify-content:space-between}.request-detail-dialog[data-view=edit] .copy-options{padding-top:10px;padding-bottom:10px}.request-detail-dialog[data-view=context] .detail-footer{flex-wrap:wrap}.request-detail-dialog[data-view=context] .detail-footer-actions{margin-left:auto}.replay-message-header{scroll-margin-top:12px}}
+@media(max-width:520px){.detail-tabs{gap:19px}.detail-footer-actions{gap:6px}.detail-footer-actions .btn{padding:0 9px}.request-heading{gap:7px}.request-origin{font-size:10px;padding:1px 5px}.detail-lineage{font-size:11px}.detail-lineage button{font-size:11px;max-width:190px}.replay-intro{gap:9px;padding:13px 12px;margin-bottom:19px}.replay-intro strong{font-size:15px}.replay-intro p{font-size:13px}.replay-toolbar{gap:10px}.replay-toolbar>div{gap:5px}.replay-toolbar strong{font-size:15px}.replay-count,.replay-reset{font-size:12px}.replay-message-header{padding:12px;gap:8px}.replay-message-toggle{gap:7px;flex-wrap:wrap}.replay-message-label{font-size:14px}.replay-message-preview{max-width:none;flex-basis:calc(100% - 22px);margin-left:21px;white-space:nowrap;font-size:12px}.replay-delete{font-size:12px}.replay-edited{font-size:10px}.replay-editor-wrap{padding:0 12px 13px}.replay-editor{font-size:15px;min-height:150px;padding:10px 12px}.replay-message[data-role=tool] .replay-editor{font-size:13px}.replay-deleted{font-size:12px;padding:9px 12px}.request-detail-dialog[data-view=edit] .detail-footer{align-items:center}.request-detail-dialog[data-view=edit] .detail-footer-note{font-size:11px}.request-detail-dialog[data-view=edit] .detail-footer .btn{height:37px;font-size:13px;padding:0 11px}}
