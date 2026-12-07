@@ -64,7 +64,7 @@ class StreamTrafficTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record['messages'][0]['content'], prompt)
         self.assertEqual(record['status'], 'completed')
         self.assertGreater(record['startedAt'], 0)
-        self.assertTrue(record['replayable'])
+        self.assertFalse(record['replayable'], 'A completed request cannot be edited and resent')
 
 
 try:
@@ -83,6 +83,43 @@ class ControllerFeedTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_deleted_active_history_is_not_saved_again_by_stream_updates(self):
+        from desktop.controller import ServiceController
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ServiceController(directory, host='127.0.0.1', port=1)
+            controller.configure_history({'enabled': True, 'value': 1, 'unit': 'days'})
+            records = {key: {'id': key, 'status': 'running', 'response': '', 'messages': [],
+                             'rawBody': {'secret': True}, 'accessKeyId': 'private'} for key in ['one', 'two', 'other']}
+            for record in records.values():
+                controller.receive_record(record)
+            result = controller.delete_history({'ids': ['one', 'two']})
+            self.assertEqual(result['deletedCount'], 2)
+            self.assertEqual([record['id'] for record in result['records']], ['other'])
+            self.assertNotIn('rawBody', result['records'][0]['snapshot'])
+            self.assertNotIn('accessKeyId', result['records'][0]['snapshot'])
+            self.assertEqual(set(controller.records), {'one', 'two', 'other'})
+            for key in ['one', 'two']:
+                controller.receive_record({**records[key], 'status': 'completed', 'response': 'done'})
+            self.assertEqual([record['id'] for record in controller.store.load()['records']], ['other'])
+            controller.receive_record({**records['one'], 'id': 'new-request'})
+            self.assertEqual({record['id'] for record in controller.store.load()['records']}, {'other', 'new-request'})
+            controller.deleteLater()
+            self.app.processEvents()
+
+    def test_failed_history_delete_preserves_tracking_and_saved_records(self):
+        from desktop.controller import ServiceController
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ServiceController(directory, host='127.0.0.1', port=1)
+            controller.configure_history({'enabled': True, 'value': 1, 'unit': 'days'})
+            controller.receive_record({'id': 'one', 'status': 'running', 'response': '', 'messages': []})
+            with patch.object(controller.store, 'delete', side_effect=OSError('database unavailable')):
+                with self.assertRaises(OSError):
+                    controller.delete_history({'ids': ['one']})
+            self.assertIn('one', controller.tracked)
+            self.assertEqual(len(controller.store.load()['records']), 1)
+            controller.deleteLater()
+            self.app.processEvents()
 
     def test_controller_coalesces_updates_keeps_final_state_and_excludes_private_body(self):
         from desktop.controller import ServiceController
@@ -161,7 +198,7 @@ class DesktopRenderingTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / 'desktop' / 'web'
         html = (root / 'index.html').read_text(encoding='utf-8')
         fixture = '''<script>
-        window.testCopies=[];window.testCommands=[];window.testHistory=[];
+        window.testCopies=[];window.testCommands=[];window.testInterrupts=[];window.testHistory=[];window.testDeletes=[];window.testDeleteFailure=false;window.testHistoryDetailCalls=[];
         window.testClockOffset=0;
         const realNow=performance.now.bind(performance);performance.now=()=>realNow()+testClockOffset;
         const realInterval=window.setInterval;window.setInterval=(fn,ms)=>{if(ms===1000){window.testTick=fn;window.testClockPeriod=ms;return 0;}return realInterval(fn,ms);};
@@ -169,8 +206,19 @@ class DesktopRenderingTests(unittest.TestCase):
         window.Native={on(fn){window.testEmit=fn;},async call(method,payload){
           if(method==='snapshot')return {service:info,requests:[],logs:[],trayEnabled:true};
           if(method==='history.load')return {config:{enabled:false,value:7,unit:'days'},records:structuredClone(testHistory)};
+          if(method==='history.detail'){
+            testHistoryDetailCalls.push(payload.id);const record=testHistory.find(item=>item.id===payload.id);
+            return record?{...structuredClone(record),summary:false,snapshot:structuredClone(record.fullSnapshot||record.snapshot)}:null;
+          }
+          if(method==='history.delete'){
+            testDeletes.push(payload.ids);
+            if(testDeleteFailure)throw new Error('test delete failed');
+            const before=testHistory.length;testHistory=testHistory.filter(record=>!payload.ids.includes(record.id));
+            return {config:{enabled:false,value:7,unit:'days'},records:structuredClone(testHistory),deletedCount:before-testHistory.length};
+          }
           if(method==='copy')testCopies.push(payload.text);
-          if(method==='replay'){testCommands.push(payload);return {id:'independent'};}
+          if(method==='replay'){testCommands.push(payload);return {id:payload.sourceId};}
+          if(method==='interrupt'){testInterrupts.push(payload);return {id:payload.requestId};}
         }};
         window.makeRecord=(id='test')=>({id,model:'x',actualModel:'y',provider:'test',baseUrl:'https://test',keyName:'test',keyMasked:'masked',
           status:'running',tokens:0,elapsed:0,retries:0,messages:[],response:'',attempts:[],error:'',replayable:true});
@@ -209,6 +257,61 @@ class DesktopRenderingTests(unittest.TestCase):
                 return
             self.wait(20)
         self.fail('Timed out: ' + condition)
+
+    def test_browser_context_menu_is_suppressed(self):
+        self.assertTrue(self.js('''(()=>{const event=new MouseEvent('contextmenu',{bubbles:true,cancelable:true});
+          return !document.body.dispatchEvent(event)&&event.defaultPrevented;})()'''))
+
+    def test_history_summaries_load_full_context_only_when_detail_is_opened(self):
+        self.js('''const now=Date.now(),full={...makeRecord('summary'),status:'completed',messages:[
+          {role:'system',content:'full system context'},{role:'user',content:'the title'},{role:'assistant',content:'full prior reply'}],response:'full answer'};
+          testHistory.push({id:'summary',capturedAt:now,savedAt:now,expiresAt:now+60000,summary:true,
+          snapshot:{...full,messages:[full.messages[1]],response:undefined},fullSnapshot:full});
+          document.querySelector('[data-nav="historyPage"]').click();''')
+        self.until('Boolean(document.querySelector(".history-open"))')
+        self.assertEqual(self.js('testHistoryDetailCalls.length'), 0)
+        self.js('document.querySelector(".history-open").click()')
+        self.until('document.getElementById("requestDetailDialog").open')
+        self.assertEqual(self.js('document.querySelectorAll(".context-message").length'), 3)
+        self.assertEqual(self.js('document.getElementById("detailReply").textContent'), 'full answer')
+        self.assertEqual(json.loads(self.js('JSON.stringify(testHistoryDetailCalls)')), ['summary'])
+
+    def test_delete_history_group_confirms_all_members_and_keeps_live_monitor(self):
+        self.js('''const now=Date.now();for(const id of ['one','two','other']){
+          const record={...makeRecord(id),messages:[{role:'user',content:id==='other'?'different':'same'}]};
+          testEmit({type:'request',data:record});testHistory.push({id,capturedAt:now,savedAt:now,expiresAt:now+60000,snapshot:record});
+          }document.querySelector('[data-nav="historyPage"]').click();''')
+        self.until('Boolean(document.querySelector("#historyRows .request-group-header .history-delete"))')
+        self.js('document.querySelector("#historyRows .request-group-header .history-delete").click()')
+        self.assertTrue(self.js('document.getElementById("historyDeleteDialog").open'))
+        self.assertEqual(self.js('testDeletes.length'), 0)
+        self.assertTrue(self.js('document.getElementById("historyDeleteDescription").textContent.includes("2")'))
+        self.js('document.getElementById("cancelHistoryDelete").click()')
+        self.assertEqual(self.js('testHistory.length'), 3)
+        self.js('document.querySelector("#historyRows .request-group-header .history-delete").click();document.getElementById("acceptHistoryDelete").click()')
+        self.until('!document.getElementById("historyDeleteDialog").open')
+        self.assertEqual(set(json.loads(self.js('JSON.stringify(testDeletes[0])'))), {'one', 'two'})
+        self.assertEqual(self.js('testHistory.length'), 1)
+        self.assertEqual(self.js('document.querySelector("#historyRows .history-item").dataset.id'), 'other')
+        self.assertFalse(self.js('document.getElementById("requestDetailDialog").open'))
+        self.js('document.querySelector("[data-nav=requests]").click()')
+        self.assertEqual(self.js('document.querySelectorAll("#requestRows .request-group").length'), 1)
+        self.assertEqual(self.js('document.querySelectorAll("#requestRows .history-delete").length'), 0)
+
+    def test_single_history_delete_failure_preserves_card_and_supports_retry(self):
+        self.js('''const now=Date.now();testHistory.push({id:'one',capturedAt:now,savedAt:now,expiresAt:now+60000,
+          snapshot:{...makeRecord('one'),status:'completed'}});testDeleteFailure=true;
+          document.querySelector('[data-nav="historyPage"]').click();''')
+        self.until('Boolean(document.querySelector("#historyRows .history-delete"))')
+        self.js('document.querySelector("#historyRows .history-delete").click();document.getElementById("acceptHistoryDelete").click()')
+        self.until('!document.getElementById("historyDeleteError").hidden')
+        self.assertEqual(self.js('testHistory.length'), 1)
+        self.assertTrue(self.js('document.getElementById("historyDeleteDialog").open'))
+        self.assertFalse(self.js('document.getElementById("acceptHistoryDelete").disabled'))
+        self.js('testDeleteFailure=false;document.getElementById("acceptHistoryDelete").click()')
+        self.until('!document.getElementById("historyDeleteDialog").open')
+        self.assertEqual(self.js('document.querySelectorAll("#historyRows .history-item").length'), 0)
+        self.until('document.activeElement.id === "historySearch"')
 
     def test_collapsed_context_and_editors_load_text_only_when_expanded(self):
         self.js('''window.large=makeRecord();large.messages=Array.from({length:600},(_,i)=>({role:i%2?'user':'assistant',content:'message-'+i+' '+ '上下文内容'.repeat(800)}));
@@ -312,6 +415,41 @@ class DesktopRenderingTests(unittest.TestCase):
         self.wait(100)
         self.assertTrue(self.js('!document.getElementById("sendReplay").disabled&&document.getElementById("replayValidation").hidden'))
 
+    def test_edit_entry_is_hidden_for_terminal_and_archived_requests(self):
+        for status in ('completed', 'failed', 'interrupted'):
+            with self.subTest(status=status):
+                self.js('''testEmit({type:'request',data:{...makeRecord(),status:%s,replayable:true}});
+                  document.querySelector('[data-nav="requests"]').click();document.querySelector('.request-detail-trigger').click();''' % json.dumps(status))
+                self.assertTrue(self.js('document.getElementById("detailEditTab").hidden&&document.getElementById("editAndReplay").hidden'))
+                self.js('document.getElementById("closeRequestDetail").click()')
+        self.js('''const now=Date.now();testHistory.push({id:'archived',capturedAt:now,savedAt:now,expiresAt:now+60000,
+          snapshot:{...makeRecord('archived'),replayable:true}});document.querySelector('[data-nav="historyPage"]').click();''')
+        self.wait(150)
+        self.js('document.querySelector(".history-open").click()')
+        self.assertTrue(self.js('document.getElementById("detailEditTab").hidden&&document.getElementById("editAndReplay").hidden'))
+
+    def test_edit_draft_cannot_submit_after_original_starts_returning(self):
+        self.js('''testEmit({type:'request',data:{...makeRecord(),messages:[{role:'user',content:'valid',source:'messages:0'}]}});
+          document.querySelector('[data-nav="requests"]').click();document.querySelector('.request-detail-trigger').click();
+          document.getElementById('detailEditTab').click();
+          testEmit({type:'request-update',data:{id:'test',replayable:false,replayReason:'已开始向调用方输出正文，无法编辑重发。'}});''')
+        self.wait(100)
+        self.assertTrue(self.js('document.getElementById("sendReplay").disabled&&document.getElementById("detailEditTab").hidden'))
+        self.assertTrue(self.js('document.getElementById("replayValidation").textContent.includes("输出正文")'))
+        self.js('document.getElementById("sendReplay").click()')
+        self.assertEqual(self.js('testCommands.length'), 0)
+
+    def test_interrupt_button_targets_only_open_live_request_and_hides_when_finished(self):
+        self.js('''testEmit({type:'request',data:makeRecord()});
+          document.querySelector('[data-nav="requests"]').click();document.querySelector('.request-detail-trigger').click();''')
+        self.assertTrue(self.js('!document.getElementById("interruptRequest").hidden&&!document.getElementById("interruptRequest").disabled'))
+        self.js('document.getElementById("interruptRequest").click()')
+        self.wait(100)
+        self.assertEqual(json.loads(self.js('JSON.stringify(testInterrupts)')), [{'requestId': 'test'}])
+        self.js('testEmit({type:"request-update",data:{id:"test",status:"interrupted",replayable:false}})')
+        self.wait(100)
+        self.assertTrue(self.js('document.getElementById("interruptRequest").hidden'))
+
     def test_stream_updates_only_detail_fields_and_defers_background_rendering(self):
         self.js('''testEmit({type:'request',data:{...makeRecord(),messages:[{role:'user',content:'stable context'}],response:'start'}});
           document.querySelector('[data-nav="requests"]').click();document.querySelector('.request-detail-trigger').click();''')
@@ -342,7 +480,24 @@ class DesktopRenderingTests(unittest.TestCase):
     def request_ids(self):
         return json.loads(self.js('JSON.stringify(Array.from(document.querySelectorAll("#requestRows .request-item"),row=>row.dataset.id))'))
 
-    def test_requests_prioritize_running_then_latest_update_in_each_filter(self):
+    def test_monitor_splits_whole_groups_and_moves_them_after_last_running_request_finishes(self):
+        self.js('''for(const [id,status] of [['run','running'],['done','completed'],['error','failed'],['stop','interrupted']])
+          testEmit({type:'request',data:{...makeRecord(id),status,messages:[{role:'user',content:['run','done'].includes(id)?'active group':'ended group'}]}});
+          document.querySelector('[data-nav="requests"]').click();''')
+        self.assertEqual(self.js('document.getElementById("runningRequestHeading")?.textContent'), '运行记录')
+        self.assertEqual(self.js('document.getElementById("finishedRequestHeading")?.textContent'), '历史记录')
+        self.assertEqual(self.js('document.querySelectorAll("#runningRequestRows .request-item").length'), 1)
+        self.assertEqual(self.js('document.querySelectorAll("#finishedRequestRows .request-item").length'), 1)
+        self.assertEqual(self.js('document.querySelectorAll("[data-filter]").length'), 0)
+        self.js('document.querySelector("#runningRequestRows .request-group-toggle").click();document.querySelector("#finishedRequestRows .request-group-toggle").click()')
+        self.assertEqual(self.request_ids(), ['run', 'done', 'stop', 'error'])
+        self.js('testEmit({type:"request-update",data:{id:"run",status:"completed",replayable:false}})')
+        self.wait(100)
+        self.assertEqual(self.js('document.querySelectorAll("#runningRequestRows .request-item").length'), 0)
+        self.assertEqual(self.js('document.querySelectorAll("#finishedRequestRows .request-item").length'), 4)
+        self.assertTrue(self.js('!document.getElementById("requestEmpty").hidden'))
+
+    def test_requests_prioritize_running_then_latest_update_in_history(self):
         self.js('''for(const [id,status] of [['a','running'],['b','completed'],['c','running'],['d','failed'],['e','interrupted']])
           testEmit({type:'request',data:{...makeRecord(id),status}});
           document.querySelector('[data-nav="requests"]').click();''')
@@ -353,17 +508,16 @@ class DesktopRenderingTests(unittest.TestCase):
         self.wait(100)
         self.assertEqual(self.request_ids(), ['c', 'a', 'b', 'e', 'd'])
         self.assertTrue(self.js('originalCard===document.querySelector(\'[data-id="a"]\')'))
-        self.js('document.querySelector(\'[data-filter="failed"]\').click();testEmit({type:"request-update",data:{id:"d",error:"latest"}})')
+        self.js('testEmit({type:"request-update",data:{id:"d",error:"latest"}})')
         self.wait(100)
-        self.assertEqual(self.request_ids(), ['d', 'e'])
-        self.js('document.querySelector(\'[data-filter="running"]\').click();testEmit({type:"request-update",data:{id:"c",tokens:20}})')
+        self.assertEqual(self.request_ids(), ['c', 'a', 'd', 'b', 'e'])
+        self.js('testEmit({type:"request-update",data:{id:"c",tokens:20}})')
         self.wait(100)
-        self.assertEqual(self.request_ids(), ['c', 'a'])
-        self.js('''document.querySelector('[data-filter="completed"]').click();
-          testEmit({type:'request',data:{...makeRecord('f'),status:'completed'}});
+        self.assertEqual(self.request_ids(), ['c', 'a', 'd', 'b', 'e'])
+        self.js('''testEmit({type:'request',data:{...makeRecord('f'),status:'completed'}});
           testEmit({type:'request-update',data:{id:'b',elapsed:10}});''')
         self.wait(100)
-        self.assertEqual(self.request_ids(), ['b', 'f'])
+        self.assertEqual(self.request_ids(), ['c', 'a', 'b', 'f', 'd', 'e'])
 
     def test_batched_records_use_controller_update_order(self):
         self.js('''testEmit({type:'request',data:{...makeRecord('latest'),status:'completed',updateSequence:20}});
@@ -391,8 +545,7 @@ class DesktopRenderingTests(unittest.TestCase):
         self.wait(100)
         self.assertEqual(self.request_ids(), ['newer', 'older'])
         self.assertEqual(self.js('cardMoves'), 0)
-        self.js('''document.querySelector('[data-filter="running"]').click();
-          testEmit({type:'request-update',data:{id:'older',tokens:200}});''')
+        self.js('testEmit({type:"request-update",data:{id:"older",tokens:200}})')
         self.wait(100)
         self.assertEqual(self.request_ids(), ['newer', 'older'])
 
@@ -448,7 +601,7 @@ class DesktopRenderingTests(unittest.TestCase):
         self.assertEqual(self.js('document.querySelectorAll("#requestRows .request-group-toggle").length'), 1)
         self.assertEqual(self.request_ids(), ['one', 'different', 'a'])
         self.assertTrue(self.js('document.querySelector(".request-group-summary").textContent.includes("4 次请求")'))
-        self.assertEqual(self.js('document.getElementById("countAll").textContent'), '6')
+        self.assertEqual(self.js('document.getElementById("countAll").textContent'), '0')
         self.js('document.querySelector(".request-group-toggle").click()')
         self.assertEqual(self.request_ids(), ['one', 'different', 'a', 'd', 'c', 'b'])
         self.js('testEmit({type:"request-update",data:{id:"b",status:"running",tokens:20}})')
@@ -457,10 +610,10 @@ class DesktopRenderingTests(unittest.TestCase):
         self.assertEqual(self.request_ids(), ['one', 'different', 'b', 'a', 'd', 'c'])
         self.js('document.querySelector(\'[data-id="c"] .request-detail-trigger\').click()')
         self.assertEqual(self.js('document.getElementById("detailId").textContent'), 'c')
-        self.js('document.getElementById("closeRequestDetail").click();document.querySelector(".request-group-toggle").click();document.querySelector(\'[data-filter="failed"]\').click()')
-        self.assertEqual(self.request_ids(), ['d'])
+        self.js('document.getElementById("closeRequestDetail").click();document.querySelector(".request-group-toggle").click()')
+        self.assertEqual(self.request_ids(), ['one', 'different', 'b'])
         self.js('document.querySelector(".request-group-toggle").click()')
-        self.assertEqual(self.request_ids(), ['d', 'c'])
+        self.assertEqual(self.request_ids(), ['one', 'different', 'b', 'a', 'd', 'c'])
 
     def test_history_groups_exact_messages_and_keeps_running_snapshots_frozen(self):
         self.js('''const now=Date.now();for(const [id,status] of [['h1','completed'],['h2','running'],['h3','interrupted']]){
@@ -512,8 +665,8 @@ class DesktopRenderingTests(unittest.TestCase):
           document.querySelector('[data-nav="requests"]').click();''')
         self.assertEqual(self.js('document.querySelectorAll("#requestRows .request-item").length'), 1)
         self.js('''performance.mark('group-open-start');document.querySelector('.request-group-toggle').click();performance.mark('group-open-end');
-          window.groupNode=document.querySelector('.request-group');window.recordNode=document.querySelector('[data-id="0"]');
-          mutationStats.unrelated=0;
+          window.groupNode=document.querySelector('.request-group');window.recordNode=document.querySelector('[data-id="0"]');''')
+        self.js('''mutationStats.unrelated=0;
           performance.mark('group-burst-start');for(let i=0;i<80;i++)testEmit({type:'request-update',data:{id:'0',tokens:i,elapsed:i/10}});performance.mark('group-burst-end');''')
         expand = self.js('performance.measure("group-open","group-open-start","group-open-end").duration')
         burst = self.js('performance.measure("group-burst","group-burst-start","group-burst-end").duration')

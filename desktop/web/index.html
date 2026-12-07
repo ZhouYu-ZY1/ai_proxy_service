@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%233567df'/%3E%3Cpath d='M6 6h5v5H6zm7 7h5v5h-5zM10 10l4 4' fill='none' stroke='white' stroke-width='1.3'/%3E%3C/svg%3E">
   <title>AI Proxy · 桌面服务管理器</title>
+  <link rel="icon" href="app-icon.svg" type="image/svg+xml">
   <style>
 
     :root{--canvas:#eef1f5;--surface:#fff;--sidebar:#f6f8fb;--ink:#202b3c;--muted:#758196;--line:#e8edf3;--accent:#3567df;--accent-soft:#eaf0fe;--green:#168367;--red:#c5525c;--mono:"Cascadia Code","SFMono-Regular",Consolas,monospace;--sans:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",sans-serif}
@@ -49,6 +50,7 @@
   <link rel="stylesheet" href="service-manager-replay.css">
   <link rel="stylesheet" href="service-manager-windows11.css">
   <link rel="stylesheet" href="desktop.css">
+  <link rel="stylesheet" href="theme-mint.css">
 </head>
 <body>
 <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -58,6 +60,7 @@
   <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z"/></symbol>
   <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5"/></symbol>
   <symbol id="i-restart" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 7a7 7 0 0 1 11-1l3 3M4 15l3 3a7 7 0 0 0 11-1"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M14 3h7v7m0-7L10 14M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></symbol>
@@ -81,7 +84,7 @@
 <div class="app-window" id="appWindow">
   <div class="workspace">
     <aside class="sidebar">
-      <div class="brand"><div class="brand-logo"><svg class="icon"><use href="#i-proxy"/></svg></div><div class="brand-text"><div class="brand-name">AI Proxy</div><div class="brand-sub">桌面服务管理器</div></div></div>
+      <div class="brand"><div class="brand-logo"><img src="app-icon.svg" alt="" width="36" height="36"></div><div class="brand-text"><div class="brand-name">AI Proxy</div><div class="brand-sub">桌面服务管理器</div></div></div>
       <nav class="nav" aria-label="主导航">
         <button class="nav-item active" data-nav="overview" aria-controls="overview" title="服务状态" aria-current="page"><svg class="icon"><use href="#i-grid"/></svg><span>服务状态</span></button>
         <button class="nav-item" data-nav="requests" aria-controls="requests" title="请求监控"><svg class="icon"><use href="#i-activity"/></svg><span>请求监控</span><span class="nav-count" id="navCount">0</span></button>
@@ -117,8 +120,11 @@
         <section class="page" id="requests" aria-labelledby="requestHeading" hidden>
           <header class="page-header"><div><h1 id="requestHeading" tabindex="-1">请求监控</h1><p class="subtitle"><span id="activeSummary">0</span> 个请求进行中，数据随事件实时更新。</p></div><div class="header-tools"><span class="live-tag" id="requestLive"><span class="dot"></span>实时</span></div></header>
           <div class="requests-workspace">
-            <div class="request-toolbar"><div class="filters" role="group" aria-label="筛选请求"><button class="filter active" data-filter="all" aria-pressed="true">全部<small id="countAll">0</small></button><button class="filter" data-filter="running" aria-pressed="false">进行中<small id="countRunning">0</small></button><button class="filter" data-filter="completed" aria-pressed="false">已完成<small id="countCompleted">0</small></button><button class="filter" data-filter="failed" aria-pressed="false">失败<small id="countFailed">0</small></button></div><label class="search-box"><svg class="icon"><use href="#i-search"/></svg><input id="requestSearch" type="search" placeholder="搜索消息、URL 或模型" aria-label="搜索用户消息、URL、请求模型、实际模型或 Key"></label></div>
-            <div class="request-feed"><ul class="request-list" id="requestRows" aria-label="实时请求列表"></ul><div class="empty-state" id="requestEmpty" hidden>没有符合条件的请求，试试其他筛选条件。</div></div>
+            <div class="request-toolbar request-search-toolbar"><label class="search-box"><svg class="icon"><use href="#i-search"/></svg><input id="requestSearch" type="search" placeholder="搜索消息、URL 或模型" aria-label="搜索用户消息、URL、请求模型、实际模型或 Key"></label></div>
+            <div class="request-feed" id="requestRows">
+              <section class="request-section" aria-labelledby="runningRequestHeading"><div class="request-section-header"><h2 id="runningRequestHeading">运行记录</h2><span class="request-section-count" id="countRunning">0</span></div><ul class="request-list" id="runningRequestRows" aria-label="运行记录"></ul><div class="empty-state" id="requestEmpty" hidden>暂无进行中的请求。</div></section>
+              <section class="request-section" aria-labelledby="finishedRequestHeading"><div class="request-section-header"><h2 id="finishedRequestHeading">历史记录</h2><span class="request-section-count" id="countAll">0</span></div><ul class="request-list" id="finishedRequestRows" aria-label="已结束请求记录"></ul><div class="empty-state" id="finishedRequestEmpty" hidden>暂无符合条件的历史记录。</div></section>
+            </div>
             <div class="request-foot"><span><i class="dot"></i><span id="requestFeedState">实时更新</span></span><span id="requestFoot"></span></div>
           </div>
         </section>
@@ -153,7 +159,7 @@
   <section class="detail-panel" id="contextPanel" role="tabpanel" aria-labelledby="detailContextTab" tabindex="0"><p class="context-note"><span>输入消息 · 按发送顺序排列</span><span>点击消息标题可展开 / 折叠</span></p><div class="context-messages" id="contextMessages"></div><p class="replay-empty" id="contextVisibilityEmpty" hidden>当前分类下没有显示的输入消息，可在下方勾选其他分类。</p><article class="reply-card" id="detailReplyCard"><div class="reply-heading"><span class="reply-label"><svg class="icon"><use href="#i-activity"/></svg>当前回复</span><span class="reply-state" id="detailReplyState"></span></div><pre class="reply-content" id="detailReply"></pre></article></section>
   <section class="detail-panel" id="attemptsPanel" role="tabpanel" aria-labelledby="detailAttemptsTab" tabindex="0" hidden><p class="attempts-summary" id="attemptsSummary"></p><ol class="attempt-list" id="attemptList" aria-label="按时间排列的请求尝试"></ol><p class="attempt-record-note" id="attemptRecordNote" hidden></p></section>
   <section class="detail-panel" id="editPanel" role="tabpanel" aria-labelledby="detailEditTab" tabindex="0" hidden>
-    <div class="replay-intro"><svg class="icon"><use href="#i-copy"/></svg><div><strong>在独立副本中编辑</strong><p>修改或删除上下文后，使用原请求模型和当前路由配置重新发送。原请求与调用方不受影响。</p></div></div>
+    <div class="replay-intro"><svg class="icon"><use href="#i-copy"/></svg><div><strong>编辑当前请求的上下文</strong><p>编辑期间原请求继续运行。提交后停止旧的上游调用及重试，使用新上下文重新请求，并将结果返回原调用方。</p></div></div>
     <div class="replay-toolbar"><div><strong>输入上下文</strong><span class="replay-count" id="replayMessageCount"></span></div><button class="text-button replay-reset" id="resetReplay" type="button">恢复原始上下文</button></div>
     <div class="replay-deleted" id="replayDeleted" hidden><span id="replayDeletedText"></span><button id="undoReplayDelete" type="button">撤销删除</button></div>
     <div class="replay-messages" id="replayMessages"></div>
@@ -163,9 +169,10 @@
     <p class="replay-note">隐藏的输入消息仍参与重发，点击“删除”才会移除。原请求当前回复不带入。草稿保留至页面刷新，结构化消息以 JSON 编辑。</p>
   </section>
   <div class="copy-options" id="copyOptions"><span>消息分类</span><fieldset class="copy-categories"><legend class="sr-only">选择要显示和复制的消息分类</legend><label class="copy-category"><input type="checkbox" data-message-category="system" checked>系统</label><label class="copy-category"><input type="checkbox" data-message-category="user" checked>用户</label><label class="copy-category"><input type="checkbox" data-message-category="assistant" checked>历史助手</label><label class="copy-category"><input type="checkbox" data-message-category="tool" checked>工具</label><label class="copy-category"><input type="checkbox" data-message-category="response" checked>当前回复</label></fieldset><span class="category-help">仅影响显示与复制</span><button class="text-button" id="selectAllCopyCategories" type="button">全选</button></div>
-  <footer class="detail-footer"><span class="detail-footer-note" id="detailHint">当前请求记录</span><div class="detail-footer-actions"><button class="btn" id="editAndReplay" type="button">编辑并重发</button><button class="btn" id="copyRequestDetail"><svg class="icon"><use href="#i-copy"/></svg><span>复制显示内容</span></button><button class="btn primary" id="sendReplay" type="button" hidden><svg class="icon"><use href="#i-play"/></svg><span>发送独立请求</span></button></div></footer>
+  <footer class="detail-footer"><span class="detail-footer-note" id="detailHint">当前请求记录</span><div class="detail-footer-actions"><button class="btn stop" id="interruptRequest" type="button" hidden><svg class="icon"><use href="#i-stop"/></svg><span>中断请求</span></button><button class="btn" id="editAndReplay" type="button">编辑并重发</button><button class="btn" id="copyRequestDetail"><svg class="icon"><use href="#i-copy"/></svg><span>复制显示内容</span></button><button class="btn primary" id="sendReplay" type="button" hidden><svg class="icon"><use href="#i-play"/></svg><span>替换上下文并重发</span></button></div></footer>
 </dialog>
 <dialog id="confirmDialog" aria-labelledby="confirmTitle"><div class="dialog-body"><div class="dialog-symbol"><svg class="icon"><use href="#i-server"/></svg></div><h3 id="confirmTitle">停止服务？</h3><p id="confirmDescription"></p></div><div class="dialog-actions"><button class="btn" id="cancelConfirm">取消</button><button class="btn primary" id="acceptConfirm">确认停止</button></div></dialog>
+<dialog id="historyDeleteDialog" aria-labelledby="historyDeleteTitle" aria-describedby="historyDeleteDescription"><div class="dialog-body"><div class="dialog-symbol"><svg class="icon"><use href="#i-trash"/></svg></div><h3 id="historyDeleteTitle">删除这组历史请求？</h3><p id="historyDeleteDescription"></p><p id="historyDeleteError" class="history-delete-error" role="alert" hidden></p></div><div class="dialog-actions"><button class="btn" id="cancelHistoryDelete" type="button">取消</button><button class="btn stop" id="acceptHistoryDelete" type="button">确认删除</button></div></dialog>
 <div class="toast" id="toast" role="status" aria-live="polite"><svg class="icon"><use href="#i-check"/></svg><span id="toastText"></span></div>
 
 <script src="qrc:///qtwebchannel/qwebchannel.js"></script>

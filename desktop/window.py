@@ -1,31 +1,23 @@
-"""Native Windows frame, WebEngine view and real system tray integration."""
+"""Custom desktop frame, WebEngine view and real system tray integration."""
 import hashlib
 import json
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QObject, QSettings, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QObject, QSettings, QTimer, QUrl, Qt, Signal, Slot
+from PySide6.QtGui import QAction, QDesktopServices, QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
+from desktop.chrome import ChromeWindow
 from desktop.controller import ServiceController, public_history, public_record
 
 
 def app_icon():
-    pixmap = QPixmap(64, 64)
-    pixmap.fill(QColor('#168fce'))
-    painter = QPainter(pixmap)
-    painter.setPen(QColor('white'))
-    painter.setBrush(QColor('white'))
-    painter.drawRoundedRect(14, 14, 16, 16, 2, 2)
-    painter.drawRoundedRect(34, 34, 16, 16, 2, 2)
-    painter.drawLine(26, 26, 39, 39)
-    painter.end()
-    return QIcon(pixmap)
+    return QIcon(str(Path(__file__).parent / 'web' / 'app-icon.ico'))
 
 
 class LocalPage(QWebEnginePage):
@@ -77,11 +69,19 @@ class Bridge(QObject):
                     raise ValueError('服务尚未运行。')
                 controller.stop(restart=True)
             elif method == 'history.load':
-                result = public_history(controller.store.load())
+                result = public_history(controller.store.load(summary=True))
+            elif method == 'history.detail':
+                record = controller.store.detail(payload.get('id'))
+                result = {**record, 'snapshot': public_record(record['snapshot'])} if record else None
             elif method == 'history.configure':
                 result = controller.configure_history(payload)
+            elif method == 'history.delete':
+                result = controller.delete_history(payload)
             elif method == 'replay':
                 controller.replay(request_id, payload)
+                return
+            elif method == 'interrupt':
+                controller.interrupt(request_id, payload)
                 return
             elif method == 'openAdmin':
                 if not controller.healthy:
@@ -103,7 +103,7 @@ class Bridge(QObject):
             self.result(request_id, 'null', str(exc))
 
 
-class ManagerWindow(QMainWindow):
+class ManagerWindow(ChromeWindow):
     def __init__(self, data_dir, host=None, port=None, service_data_dir=None):
         super().__init__()
         self.setWindowTitle('AI Proxy · 桌面服务管理器')
@@ -117,6 +117,7 @@ class ManagerWindow(QMainWindow):
         self.controller.stopped.connect(self.finish_exit)
         self.controller.service_changed.connect(self.update_tray)
         self.view = QWebEngineView(self)
+        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.profile = QWebEngineProfile('ai-proxy-desktop', self)
         self.profile.setPersistentStoragePath(str(Path(data_dir) / 'web'))
         self.profile.setCachePath(str(Path(data_dir) / 'cache'))
@@ -127,7 +128,7 @@ class ManagerWindow(QMainWindow):
         self.bridge = Bridge(self)
         self.channel.registerObject('desktop', self.bridge)
         self.page.setWebChannel(self.channel)
-        self.setCentralWidget(self.view)
+        self.set_chrome_content(self.view)
         self.view.loadFinished.connect(self.initial_health)
         self.view.setUrl(QUrl.fromLocalFile(str(Path(__file__).parent / 'web' / 'index.html')))
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
@@ -177,9 +178,7 @@ class ManagerWindow(QMainWindow):
             self.restore()
 
     def restore(self):
-        self.showNormal()
-        self.raise_()
-        self.activateWindow()
+        self.restore_window()
 
     def hide_to_tray(self):
         if not QSystemTrayIcon.isSystemTrayAvailable():

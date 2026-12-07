@@ -8,10 +8,8 @@ import logging
 from pathlib import Path
 import sys
 import threading
-import uuid
 
-from desktop.monitor import PROTOCOL_HEADERS, RequestMonitor, current_record, current_upstream, upstream_hooks
-from desktop.payloads import replay_body
+from desktop.monitor import RequestMonitor, current_record, current_upstream, upstream_hooks
 
 
 class Output:
@@ -122,9 +120,7 @@ async def run(options, output):
         storage.CONFIG_JSON_PATH = directory / 'config_data.json'
         storage.USAGE_JSON_PATH = directory / 'usage_stats.json'
     import app as service
-    from core.config import HOST, PORT, PROXY_API_KEY
-    from core.access_keys import read_access_key_secret
-    import httpx
+    from core.config import HOST, PORT
     import uvicorn
 
     # Keep lifespan messages consistent with an explicit desktop host/port override.
@@ -146,54 +142,9 @@ async def run(options, output):
             install_observer_hooks()
             yield
     service.app.router.lifespan_context = lifespan
-    sources = {}
-    observed = RequestMonitor(service.app, output, sources)
+    observed = RequestMonitor(service.app, output)
     server = uvicorn.Server(uvicorn.Config(observed, host=options.host or HOST, port=options.port or PORT,
                                          log_config=None, access_log=False, timeout_graceful_shutdown=3))
-    tasks = set()
-
-    async def replay(command):
-        source = command['source']
-        if source.get('path') not in ('/v1/chat/completions', '/v1/responses', '/v1/messages') or not source.get('replayable'):
-            raise ValueError('此请求无法独立重发。')
-        body = replay_body(source['rawBody'], command['messages'])
-        access_id = source.get('accessKeyId', 'unauthenticated')
-        if access_id == 'unauthenticated':
-            raise ValueError('未认证请求无法重发。')
-        key = PROXY_API_KEY if access_id == 'general' else read_access_key_secret(access_id)
-        replay_token, new_id = uuid.uuid4().hex, uuid.uuid4().hex
-        title = next((item['content'] for item in reversed(source['messages']) if item['role'] == 'user'), '')
-        sources[replay_token] = {'id': new_id, 'sourceRequestId': source['id'], 'sourceTitle': title[:500]}
-
-        async def send():
-            try:
-                raw = json.dumps(body, ensure_ascii=False).encode('utf-8')
-                scope = {'type': 'http', 'asgi': {'version': '3.0', 'spec_version': '2.4'}, 'http_version': '1.1',
-                         'method': 'POST', 'scheme': 'http', 'path': source['path'], 'raw_path': source['path'].encode(),
-                         'query_string': b'', 'root_path': '', 'server': ('desktop.local', 80), 'client': ('127.0.0.1', 0),
-                         'headers': [(b'content-type', b'application/json'), (b'content-length', str(len(raw)).encode()),
-                                     (b'authorization', ('Bearer ' + key).encode()), (b'x-api-key', key.encode()),
-                                     (b'x-desktop-replay', replay_token.encode())]}
-                scope['headers'].extend((name.encode(), value.encode('latin-1')) for name, value in source.get('protocolHeaders', {}).items() if name in PROTOCOL_HEADERS)
-                delivered = False
-                async def receive():
-                    nonlocal delivered
-                    if not delivered:
-                        delivered = True
-                        return {'type': 'http.request', 'body': raw, 'more_body': False}
-                    await asyncio.Future()
-                async def discard(message):
-                    pass
-                await observed(scope, receive, discard)
-            except Exception as exc:
-                logging.getLogger('ai_proxy_service').error('独立重发失败：%s', exc)
-            finally:
-                sources.pop(replay_token, None)
-        task = asyncio.create_task(send())
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
-        await asyncio.sleep(0)
-        return {'id': new_id}
 
     async def command_received(command):
         try:
@@ -201,7 +152,9 @@ async def run(options, output):
                 server.should_exit = True
                 return
             if command.get('command') == 'replay':
-                result = await replay(command)
+                result = await observed.replay(command.get('sourceId'), command.get('messages'))
+            elif command.get('command') == 'interrupt':
+                result = await observed.interrupt(command.get('requestId'))
             else:
                 raise ValueError('未知控制操作。')
             output({'type': 'result', 'id': command['id'], 'data': result})
@@ -230,9 +183,7 @@ async def run(options, output):
         await server.serve()
     finally:
         ready_task.cancel()
-        for task in list(tasks):
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(ready_task, return_exceptions=True)
 
 
 def main():

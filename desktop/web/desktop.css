@@ -21,3 +21,22 @@
 .request-group-action{margin-left:auto;white-space:nowrap}.request-group-toggle>.icon{width:14px;height:14px;flex-shrink:0;transition:transform .15s}.request-group[data-expanded=true] .request-group-toggle>.icon{transform:rotate(90deg)}
 .request-group-records{list-style:none;padding:0;margin:0;display:grid;gap:0}.request-group-records>.request-item{border:0;border-radius:0}.request-group-records>.request-item+.request-item,.request-group-records>.history-item+.history-item{border-top:1px solid #e4ebf5}.request-group-records .history-open{border:0;border-radius:0}
 @media(max-width:520px){.request-group-toggle{padding:11px 15px;gap:8px;font-size:11px}}
+.request-search-toolbar{justify-content:flex-end;margin-bottom:10px}
+.request-section+.request-section{margin-top:22px}
+.request-section-header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.request-section-header h2{margin:0;font-size:14px;font-weight:600;color:#536b8d}
+.request-section-count{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.request-section .empty-state{padding:22px 12px;font-size:12px}
+.request-group-header{display:flex;align-items:stretch;border-bottom:1px solid var(--line)}
+.request-group-header>.request-group-toggle{flex:1;min-width:0;width:auto;border-bottom:0}
+.history-delete{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:5px 7px;border:0;border-radius:6px;background:transparent;color:var(--red);font-size:11px;white-space:nowrap;flex-shrink:0}
+.history-delete>.icon{width:14px;height:14px}
+.history-delete:hover{background:#fcf1f0}.history-delete:disabled{opacity:.45;cursor:default}
+.request-group-header>.history-delete{align-self:center;margin:0 12px 0 3px}
+.history-card{display:flex;align-items:stretch;min-width:0;overflow:hidden;border:1px solid var(--line);border-radius:12px;background:#fff}
+.history-card>.history-open{flex:1;min-width:0;width:auto;border:0;border-radius:0}
+.history-card>.history-delete{align-self:center;margin:0 12px 0 0}
+.request-group-records .history-card{border:0;border-radius:0}
+.request-group-records .history-card>.history-delete{display:none}
+#historyDeleteDialog .history-delete-error{color:var(--red);font-size:12px}
+@media(max-width:520px){.request-group-header>.history-delete{margin-right:6px}.history-card>.history-delete{margin-right:5px}.history-delete{padding:5px;font-size:10px;gap:3px}.history-delete>.icon{width:12px;height:12px}}

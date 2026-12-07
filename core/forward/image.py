@@ -100,7 +100,7 @@ def _fail_image_task(state: ImageTaskState, exc: Exception):
 
 async def _image_task_response(request: Request, state: ImageTaskState) -> Response:
     try:
-        status_code, content, media_type = await state.future
+        status_code, content, media_type = await asyncio.shield(state.future)
     finally:
         if state.actual_model is not None:
             request.state.audit_model = state.actual_model
@@ -267,6 +267,9 @@ async def _forward_dual_image_normal(
 
     try:
         result = await _try_dual_configs(configs, _post, error_label="image")
+    except asyncio.CancelledError:
+        _fail_image_task(state, HTTPException(status_code=499, detail="Image request interrupted"))
+        raise
     except HTTPException as exc:
         _fail_image_task(state, exc)
         raise

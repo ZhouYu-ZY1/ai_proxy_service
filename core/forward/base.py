@@ -211,6 +211,9 @@ async def forward_stream(request: Request, payload: dict, path: str, *, api_type
             prefetched, stream_iter, has_output = await _prefetch_stream_until_output(
                 response, request, api_type, input_tokens,
             )
+        except asyncio.CancelledError:
+            await upstream_cm.__aexit__(None, None, None)
+            raise
         except (StreamIdleTimeout, httpx.TimeoutException, httpx.RequestError) as exc:
             await upstream_cm.__aexit__(None, None, None)
             if attempt < RETRY_ATTEMPTS:

@@ -1,4 +1,4 @@
-"""ASGI observer. It tees bytes without changing the caller's request or response."""
+"""Desktop ASGI monitoring and controls for requests on their original connections."""
 import asyncio
 import codecs
 from contextvars import ContextVar
@@ -10,6 +10,7 @@ import httpx
 
 from desktop.payloads import display_messages
 from desktop.events import RequestPublisher
+from desktop.live_requests import LiveRequest
 
 current_record = ContextVar('desktop_request', default=None)
 current_upstream = ContextVar('desktop_upstream', default=None)
@@ -97,9 +98,21 @@ class ResponseReader:
 
 
 class RequestMonitor:
-    def __init__(self, app, emit, replay_sources=None):
+    def __init__(self, app, emit):
         self.app, self.emit = app, emit
-        self.replay_sources = replay_sources if replay_sources is not None else {}
+        self.active = {}
+
+    async def replay(self, source_id, messages):
+        control = self.active.get(source_id)
+        if control is None:
+            raise ValueError('原请求已结束或不存在，无法编辑重发。')
+        return await control.replace(messages)
+
+    async def interrupt(self, request_id):
+        control = self.active.get(request_id)
+        if control is None:
+            raise ValueError('原请求已结束或不存在，无法中断。')
+        return await control.interrupt()
 
     async def __call__(self, scope, receive, send):
         path = scope.get('path', '')
@@ -107,21 +120,27 @@ class RequestMonitor:
             return await self.app(scope, receive, send)
         started = time.perf_counter()
         headers = dict(scope.get('headers', []))
-        replay_token = headers.get(b'x-desktop-replay', b'').decode('ascii', 'ignore')
-        lineage = self.replay_sources.pop(replay_token, {})
         record = {'id': uuid.uuid4().hex, 'path': path, 'model': '—', 'actualModel': '—', 'baseUrl': '等待上游连接',
                   'provider': '—', 'keyName': '', 'keyMasked': '—', 'routeName': '等待连接', 'tokens': 0, 'elapsed': 0, 'retries': 0,
                   'status': 'running', 'time': datetime.now().strftime('%H:%M:%S'), 'startedAt': time.time() * 1000, 'messages': [], 'response': '',
-                  'attempts': [], 'error': '', 'replayable': False, **lineage}
+                  'attempts': [], 'error': '', 'replayable': False}
         record['protocolHeaders'] = {name: headers[name.encode()].decode('latin-1') for name in PROTOCOL_HEADERS if name.encode() in headers}
         scope.setdefault('state', {})['audit_request_id'] = record['id']
         record['_scope'] = scope
-        record['_emit'] = lambda: publish()
+        record['_emit'] = lambda force=False: publish(force)
         record['_started'] = started
+        control = LiveRequest(record, MAX_BODY)
+        scope['state']['desktop_edit'] = control
+        self.active[record['id']] = control
         reader = ResponseReader(record)
         body = bytearray()
         status = 500
         disconnected = False
+        response_finished = False
+        response_started = False
+        body_complete = False
+        content_length = None
+        body_sent = 0
         last_emit = 0
         publisher = RequestPublisher()
 
@@ -132,18 +151,32 @@ class RequestMonitor:
             audit = scope['state']
             record['tokens'] = int(audit.get('audit_output_tokens') or audit.get('audit_token_count') or record['tokens'])
             record['accessKeyId'] = audit.get('audit_access_key_id', 'unauthenticated')
-            record['replayable'] = bool(record.get('rawBody') and record['accessKeyId'] != 'unauthenticated' and path in ('/v1/messages', '/v1/responses', '/v1/chat/completions'))
+            record['replayReason'] = control.unavailable_reason() if control else '此协议不支持编辑重发。'
+            record['replayable'] = not record['replayReason']
             if force or now - last_emit >= .05:
                 last_emit = now
                 event = publisher.update(record)
                 if event:
                     self.emit(event)
 
-        async def observed_receive():
+        inbound = asyncio.Queue(maxsize=1)
+
+        async def read_client():
             nonlocal disconnected
-            message = await receive()
-            if message['type'] == 'http.disconnect':
-                disconnected = True
+            while True:
+                message = await receive()
+                if message['type'] == 'http.disconnect':
+                    if not response_finished and not body_complete:
+                        disconnected = True
+                        if control:
+                            control.disconnect()
+                        publish(True)
+                    await inbound.put(message)
+                    return
+                await inbound.put(message)
+
+        async def observed_receive():
+            message = await inbound.get()
             if message['type'] == 'http.request':
                 if len(body) <= MAX_BODY:
                     body.extend(message.get('body', b'')[:MAX_BODY + 1 - len(body)])
@@ -163,19 +196,40 @@ class RequestMonitor:
             return message
 
         async def observed_send(message):
-            nonlocal status
+            nonlocal status, response_finished, response_started, body_complete, content_length, body_sent
             if message['type'] == 'http.response.start':
+                response_started = True
                 status = message['status']
-                reader.sse = b'text/event-stream' in dict(message.get('headers', [])).get(b'content-type', b'')
+                response_headers = dict(message.get('headers', []))
+                reader.sse = b'text/event-stream' in response_headers.get(b'content-type', b'')
+                try:
+                    content_length = int(response_headers[b'content-length'])
+                except (KeyError, ValueError):
+                    content_length = None
             elif message['type'] == 'http.response.body':
+                if control and not control.output_started and (message.get('body') or not message.get('more_body')):
+                    control.output_started = True
+                    publish(True)
                 reader.feed(message.get('body', b''), final=not message.get('more_body'))
+                body_sent += len(message.get('body', b''))
+                body_complete = content_length is not None and body_sent >= content_length or reader.sse and reader.ended
+                if body_complete:
+                    control.response_finished = True
                 publish()
+                if not message.get('more_body'):
+                    response_finished = True
+                    if control:
+                        control.response_finished = True
             await send(message)
 
         token = current_record.set(record)
+        client_reader = asyncio.create_task(read_client())
         publish(True)
         try:
-            await self.app(scope, observed_receive, observed_send)
+            app_task = asyncio.create_task(self.app(scope, observed_receive, observed_send))
+            if control:
+                control.root_task = app_task
+            await app_task
             if disconnected:
                 record['status'], record['error'] = 'interrupted', '调用方已断开连接。'
             elif status >= 400 or record['error'] and reader.sse:
@@ -186,12 +240,30 @@ class RequestMonitor:
             else:
                 record['status'] = 'completed'
         except asyncio.CancelledError:
-            record['status'], record['error'] = 'interrupted', '请求已取消或服务正在停止。'
-            raise
+            manual = control is not None and control.interrupted
+            reason = '请求已被手动中断，所有上游尝试及后续重试已停止。' if manual else '调用方已断开连接。' if disconnected else '请求已取消或服务正在停止。'
+            record['status'], record['error'] = 'interrupted', reason
+            if not manual:
+                raise
+            if not disconnected and not response_finished:
+                error = json.dumps({'error': {'code': 'request_interrupted', 'message': reason}}, ensure_ascii=False).encode('utf-8')
+                if not response_started:
+                    await send({'type': 'http.response.start', 'status': 499, 'headers': [(b'content-type', b'application/json')]})
+                elif reader.sse:
+                    error = b'event: error\ndata: ' + error + b'\n\n'
+                else:
+                    error = b''
+                await send({'type': 'http.response.body', 'body': error, 'more_body': False})
+                response_finished = True
         except Exception as exc:
             record['status'], record['error'] = 'failed', str(exc)[:1500]
             raise
         finally:
+            client_reader.cancel()
+            await asyncio.gather(client_reader, return_exceptions=True)
+            self.active.pop(record['id'], None)
+            if control:
+                control.finished = True
             for attempt in record['attempts']:
                 if attempt['status'] == 'running':
                     chosen = record.get('_selected')
@@ -200,6 +272,8 @@ class RequestMonitor:
                     attempt['elapsed'] = round(time.perf_counter() - attempt.pop('_started', started), 3)
             publish(True)
             current_record.reset(token)
+            if control:
+                control.closed.set()
 
 
 def upstream_hooks(provider_loader):

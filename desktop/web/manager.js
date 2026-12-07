@@ -4,18 +4,22 @@
   const numberFormatter=new Intl.NumberFormat('en-US');
   const number = value => numberFormatter.format(value);
   const escape = value => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
-  const state = {service:'stopped',uptime:0,pid:null,updatedAt:Date.now(),filter:'all',query:'',paused:false,errorsOnly:false,unread:0,tray:false,pending:null,logs:[],requests:[]};
+  const state = {service:'stopped',uptime:0,pid:null,updatedAt:Date.now(),query:'',paused:false,errorsOnly:false,unread:0,tray:false,pending:null,logs:[],requests:[]};
   let serviceInfo={healthy:false,address:'',listenAddress:'',error:''};
   const labels = {running:'生成中',completed:'已完成',failed:'请求失败',interrupted:'已中断'};
   const serviceLabels = {running:'运行中',stopped:'已停止',starting:'启动中',stopping:'停止中',restarting:'重启中',external:'端口已占用'};
   let toastTimer,uptimeBase=state.uptime,uptimeAnchor=performance.now();
   const detailView={request:null,tab:'context',opener:null,contextSignature:null,archive:null,draft:null};
   const replayDrafts=new Map();
+  const replayPending=new Set(),interruptPending=new Set();
   const historyState={ready:false,busy:false,config:{enabled:false,value:7,unit:'days'},records:[],query:'',error:'',expiryTimer:null};
+  const historyDelete={ids:[],opener:null};
+  let historyDetailSequence=0;
   let historyWork=Promise.resolve();
   const titleCache=new WeakMap(),dirtyRequests=new Set(),logNodes=new Map(),detailFields=new Set();
   const messageGroupCache=new WeakMap(),elapsedClocks=new WeakMap(),requestOrder=new WeakMap(),requestStarts=new WeakMap();
-  const requestGroups={nodes:new Map(),expanded:new Set()},historyGroups={nodes:new Map(),expanded:new Set()};
+  const requestGroups={nodes:new Map(),expanded:new Set()},finishedGroups={nodes:new Map(),expanded:new Set()},historyGroups={nodes:new Map(),expanded:new Set()};
+  finishedGroups.expanded=requestGroups.expanded;
   let requestSequence=0,groupSequence=0,requestStartSequence=0;
   let activePage='overview',renderTimer=null,requestListDirty=true,countsDirty=true,logsDirty=true,detailDirty=false,serviceDirty=false;
   function scheduleRender(){
@@ -90,8 +94,10 @@
         if(!root){
           root=document.createElement('li');root.className='request-group';root._groupKey=key;
           const controls='requestGroupRecords'+(++groupSequence);
-          root.innerHTML='<button type="button" class="request-group-toggle" aria-controls="'+controls+'"><span class="request-group-summary"></span><span class="request-group-statuses"></span><span class="request-group-action"></span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button><ul class="request-group-records" id="'+controls+'"></ul>';
+          const toggle='<button type="button" class="request-group-toggle" aria-controls="'+controls+'"><span class="request-group-summary"></span><span class="request-group-statuses"></span><span class="request-group-action"></span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>';
+          root.innerHTML=(view===historyGroups?'<div class="request-group-header">'+toggle+historyDeleteMarkup('删除整组')+'</div>':toggle)+'<ul class="request-group-records" id="'+controls+'"></ul>';
         }
+        if(view===historyGroups){root._historyIds=members.map(record=>record.id);root.querySelector('.history-delete').title='删除该组全部 '+members.length+' 条历史记录';}
         const expanded=view.expanded.has(key),button=root.querySelector('.request-group-toggle'),counts=new Map();
         for(const member of members){const status=requestFor(member).status;counts.set(status,(counts.get(status)||0)+1);}
         setDetailText(button.querySelector('.request-group-summary'),members.length+' 次请求');
@@ -120,8 +126,9 @@
     render();button.focus({preventScroll:true});return true;
   }
   function formatHistoryTime(stamp){return new Date(stamp).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});}
+  function historyDeleteMarkup(label){return '<button type="button" class="history-delete"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg><span>'+label+'</span></button>';}
   function historyMarkup(record){
-    return '<li class="history-item" data-id="'+escape(record.id)+'"><button class="history-open" aria-haspopup="dialog" aria-controls="requestDetailDialog"><span class="history-main"><span class="history-title"></span><span class="history-meta"><time class="history-time"></time><code class="history-model"></code><span class="history-retries"></span><span class="request-origin" hidden>独立重发</span></span></span><span class="history-outcome"><span class="history-status"></span><span class="history-numbers"></span></span></button></li>';
+    return '<li class="history-item" data-id="'+escape(record.id)+'"><div class="history-card"><button class="history-open" aria-haspopup="dialog" aria-controls="requestDetailDialog"><span class="history-main"><span class="history-title"></span><span class="history-meta"><time class="history-time"></time><code class="history-model"></code><span class="history-retries"></span><span class="request-origin" hidden>独立重发</span></span></span><span class="history-outcome"><span class="history-status"></span><span class="history-numbers"></span></span></button>'+historyDeleteMarkup('删除')+'</div></li>';
   }
   function renderHistory(){
     const rows=$('historyRows'),now=Date.now();
@@ -139,6 +146,7 @@
       if(badge.dataset.status!==request.status){badge.innerHTML=request.status==='running'?'<span class="history-running">记录时生成中</span>':statusMarkup(request);badge.dataset.status=request.status;}
       button.title='查看完整请求 · '+title;button.setAttribute('aria-label','查看历史请求：'+title);
     });
+    rows.querySelectorAll('.history-delete').forEach(button=>{button.disabled=historyState.busy;});
     $('historyCount').textContent=historyState.ready?(historyState.query?visible.length+' 条匹配 · 共 '+retained.length+' 条记录':'共 '+retained.length+' 条记录'):'正在读取记录…';
     $('historyEmpty').hidden=visible.length>0;
     const searching=!!historyState.query,enabled=historyState.config.enabled;
@@ -188,7 +196,60 @@
     }catch(error){historyFailure(error);}
     finally{historyState.busy=false;renderHistory();}
   }
+  function confirmHistoryDelete(button){
+    if(historyState.busy||$('historyDeleteDialog').open)return;
+    historyDelete.ids=[...(button.closest('.request-group')?._historyIds||[button.closest('.history-item').dataset.id])];
+    historyDelete.opener=button;
+    $('historyDeleteTitle').textContent=historyDelete.ids.length>1?'删除这组历史请求？':'删除这条历史请求？';
+    $('historyDeleteDescription').textContent='将永久删除 '+historyDelete.ids.length+' 条历史请求记录，无法恢复。正在进行的请求会继续运行。';
+    $('historyDeleteError').hidden=true;
+    $('historyDeleteDialog').showModal();$('cancelHistoryDelete').focus();
+  }
+  async function deleteHistoryGroup(){
+    if(historyState.busy||!historyDelete.ids.length)return;
+    const ids=[...historyDelete.ids];
+    historyState.busy=true;renderHistory();
+    $('cancelHistoryDelete').disabled=true;$('acceptHistoryDelete').disabled=true;
+    $('acceptHistoryDelete').textContent='正在删除…';$('historyDeleteError').hidden=true;
+    try{
+      const result=await queueHistoryWork(async()=>{const result=await ServiceManagerHistory.delete(ids);applyHistoryResult(result);return result;});
+      $('historyDeleteDialog').close();toast('已删除 '+result.deletedCount+' 条历史请求记录');
+    }catch(error){
+      $('historyDeleteError').textContent='删除未完成：'+(error.message||'请稍后重试。');$('historyDeleteError').hidden=false;
+    }finally{
+      historyState.busy=false;renderHistory();
+      $('cancelHistoryDelete').disabled=false;$('acceptHistoryDelete').disabled=false;$('acceptHistoryDelete').textContent='确认删除';
+    }
+  }
+  async function openHistoryDetail(record,opener){
+    if(!record.summary){openRequestDetail(record.id,opener,record);return;}
+    const sequence=++historyDetailSequence,page=activePage;
+    if(opener){opener.disabled=true;opener.setAttribute('aria-busy','true');}
+    try{
+      const detail=await ServiceManagerHistory.detail(record.id);
+      if(sequence!==historyDetailSequence||page!==activePage)return;
+      if(!detail){toast('该历史请求已删除或到期。');refreshHistory();return;}
+      openRequestDetail(record.id,opener,detail);
+    }catch(error){toast('读取请求详情失败：'+error.message);}
+    finally{if(opener){opener.disabled=false;opener.removeAttribute('aria-busy');}}
+  }
   const roleNames={system:'系统指令',user:'用户消息',assistant:'历史回复',tool:'工具结果'};
+  function replayUnavailable(){
+    const request=detailView.request;
+    if(detailView.archive)return '历史请求无法编辑重发。';
+    if(!request||request.status!=='running')return request?.replayReason||'原请求已结束，无法编辑重发。';
+    if(!request.replayable)return request.replayReason||'此请求无法编辑重发（未认证、内容过大或已开始输出）。';
+    return '';
+  }
+  function renderRequestActions(){
+    const request=detailView.request,editing=detailView.tab==='edit';
+    const available=!replayUnavailable();
+    $('detailEditTab').hidden=!available;
+    $('editAndReplay').hidden=editing||!available;
+    $('interruptRequest').hidden=!!detailView.archive||!request||request.status!=='running';
+    $('interruptRequest').disabled=state.service!=='running'||interruptPending.has(request?.id);
+    if(editing)renderReplaySummary();
+  }
   function ensureReplayDraft(){
     const request=detailView.request;if(!request)return null;
     if(!replayDrafts.has(request.id)){
@@ -214,12 +275,12 @@
     $('replayMessageCount').textContent=visible===summary.count?summary.count+' 条消息':'显示 '+visible+' / '+summary.count+' 条';
     $('resetReplay').disabled=!summary.dirty;
     $('replayDeleted').hidden=summary.deleted===0;
-    $('replayDeletedText').textContent='已移除 '+summary.deleted+' 条上下文，原请求保持不变。';
+    $('replayDeletedText').textContent='已移除 '+summary.deleted+' 条上下文，提交重发后生效。';
     $('replayEmpty').hidden=visible>0;
     $('replayEmpty').textContent=summary.count?'当前分类下没有显示的输入消息。隐藏的消息仍参与重发。':'上下文已全部移除，可撤销删除或恢复原始上下文。';
-    const message=detailView.request?.replayable===false?'此请求无法编辑重发（未认证、内容过大或协议不支持）。':!summary.valid?'至少保留一条非空的用户消息后再发送。':state.service!=='running'?'服务尚未运行，请先启动服务再重发。':'';
+    const message=replayUnavailable()||(!summary.valid?'至少保留一条非空的用户消息后再发送。':state.service!=='running'?'服务尚未运行，无法编辑重发。':'');
     $('replayValidation').hidden=!message;$('replayValidation').textContent=message;
-    $('sendReplay').disabled=!summary.valid||state.service!=='running'||detailView.request?.replayable===false;
+    $('sendReplay').disabled=!!message||replayPending.has(draft.sourceId)||interruptPending.has(draft.sourceId);
     updateCopySelection();
   }
   function renderReplay(){
@@ -230,16 +291,28 @@
   }
   async function submitReplay(){
     const draft=detailView.draft;if(!draft||!ServiceManagerReplay.summary(draft).valid)return;
-    if(!detailView.request.replayable){toast('此请求无法编辑重发，请重新发送客户端请求。');return;}
+    const reason=replayUnavailable();if(reason){toast(reason);return;}
+    if(replayPending.has(draft.sourceId)||interruptPending.has(draft.sourceId))return;
+    replayPending.add(draft.sourceId);
     $('sendReplay').disabled=true;
     try{
       const result=await Native.call('replay',{sourceId:draft.sourceId,messages:ServiceManagerReplay.messages(draft)});
       replayDrafts.delete(draft.sourceId);navigate('requests',{focus:false});
       if(state.requests.some(item=>item.id===result.id))openRequestDetail(result.id,null);
       else pendingDetailId=result.id;
-      toast('独立请求已发送');
+      toast('已替换当前请求上下文，结果将返回原调用方');
     }catch(error){toast(error.message);}
-    finally{if(detailView.draft)renderReplaySummary();}
+    finally{replayPending.delete(draft.sourceId);if(detailView.draft)renderReplaySummary();}
+  }
+  async function interruptRequest(){
+    const request=detailView.request;
+    if(detailView.archive||!request||request.status!=='running'||interruptPending.has(request.id))return;
+    interruptPending.add(request.id);renderRequestActions();
+    try{
+      await Native.call('interrupt',{requestId:request.id});
+      toast('已中断当前请求及其全部重试');
+    }catch(error){toast(error.message);}
+    finally{interruptPending.delete(request.id);renderRequestActions();}
   }
   async function viewSourceRequest(){
     const id=detailView.request?.sourceRequestId;if(!id)return;
@@ -248,7 +321,7 @@
     let archive=historyState.records.find(item=>item.id===id&&item.expiresAt>Date.now());
     if(!archive){await refreshHistory();archive=historyState.records.find(item=>item.id===id&&item.expiresAt>Date.now());}
     if(detailView.request?.sourceRequestId!==id)return;
-    if(archive){openRequestDetail(id,null,archive);return;}
+    if(archive){await openHistoryDetail(archive,null);return;}
     toast('原请求已不在当前列表或保留期限内。');
   }
   function messageMarkup(message,index,expanded){
@@ -296,6 +369,7 @@
     if(changed('status')){
       const badge=$('detailStatus');if(badge.dataset.status!==request.status){badge.innerHTML=statusMarkup(request);badge.dataset.status=request.status;}
     }
+    if(changed('status','replayable','replayReason'))renderRequestActions();
     const messages=request.messages||[],signature=messages;
     if(changed('messages')&&detailView.contextSignature!==signature){
       const position=$('contextPanel').scrollTop;
@@ -317,6 +391,7 @@
     if(detailView.tab==='attempts'&&changed('attempts','retries','status'))renderAttempts(request);
   }
   function selectDetailTab(tab,focus=false){
+    if(tab==='edit'&&replayUnavailable()){toast(replayUnavailable());return;}
     detailView.tab=['context','attempts','edit'].includes(tab)?tab:'context';
     const editing=detailView.tab==='edit';
     $('requestDetailDialog').dataset.view=detailView.tab;
@@ -328,7 +403,8 @@
     });
     $('contextPanel').hidden=detailView.tab!=='context';$('attemptsPanel').hidden=detailView.tab!=='attempts';$('editPanel').hidden=!editing;
     $('copyOptions').hidden=detailView.tab==='attempts';
-    $('editAndReplay').hidden=editing;$('copyRequestDetail').hidden=false;$('sendReplay').hidden=!editing;
+    $('copyRequestDetail').hidden=false;$('sendReplay').hidden=!editing;
+    renderRequestActions();
     $('detailLineage').hidden=editing||!detailView.request?.sourceRequestId;
     if(editing)renderReplay();
     updateCopySelection();
@@ -360,7 +436,7 @@
     $('copyRequestDetail').querySelector('span').textContent=context?'复制显示内容':'复制重试记录';
     if(detailView.tab==='edit'){
       const summary=detailView.draft?ServiceManagerReplay.summary(detailView.draft):{edited:0,deleted:0};
-      $('detailHint').textContent=summary.edited||summary.deleted?'副本 · 修改 '+summary.edited+' 条 · 删除 '+summary.deleted+' 条':'独立副本 · 隐藏消息仍会发送';
+      $('detailHint').textContent=summary.edited||summary.deleted?'修改 '+summary.edited+' 条 · 删除 '+summary.deleted+' 条':'提交后替换当前请求 · 隐藏消息仍会发送';
       return;
     }
     const source=detailView.archive?'历史快照 · '+formatHistoryTime(detailView.archive.savedAt):'实时请求';
@@ -402,11 +478,12 @@
     $('errorOnly').classList.toggle('active',state.errorsOnly);$('errorOnly').setAttribute('aria-pressed',String(state.errorsOnly));
     consoleBox.scrollTop=state.paused?oldTop:consoleBox.scrollHeight;
   }
-  function requestMatches(request){return (state.filter==='all'||request.status===state.filter||(state.filter==='failed'&&request.status==='interrupted'))&&(!state.query||`${requestTitle(request)} ${request.id} ${request.model} ${request.actualModel} ${request.provider} ${request.baseUrl} ${request.keyName} ${request.keyMasked}`.toLowerCase().includes(state.query));}
+  function requestMatches(request){return !state.query||`${requestTitle(request)} ${request.id} ${request.model} ${request.actualModel} ${request.provider} ${request.baseUrl} ${request.keyName} ${request.keyMasked}`.toLowerCase().includes(state.query);}
   function statusMarkup(request){return `<span class="state ${request.status}">${request.status==='running'?'<span class="pulse-bars" aria-hidden="true"><i></i><i></i><i></i></span>':request.status==='completed'?'<svg class="icon" style="width:11px;height:11px"><use href="#i-check"/></svg>':'<svg class="icon" style="width:11px;height:11px"><use href="#i-info"/></svg>'}${labels[request.status]}</span>`;}
   function requestMarkup(request){return `<li class="request-item" data-id="${escape(request.id)}"><div class="request-top"><div class="request-url-wrap"><span class="request-url">${escape(request.baseUrl)}</span><button class="copy-inline" data-copy-url="${escape(request.baseUrl)}" title="复制 URL" aria-label="复制 URL ${escape(request.baseUrl)}"><svg class="icon"><use href="#i-copy"/></svg></button></div><div class="request-metrics"><span class="token-readout ${request.status==='running'?'running':''}"><span class="token-value">${number(request.tokens)}</span><span class="token-unit">Token</span></span><span class="duration">${elapsedSeconds(request).toFixed(1)} s</span><span class="request-status" data-status="${request.status}">${statusMarkup(request)}</span></div></div><p class="request-message-preview">${escape(requestTitle(request))}</p><div class="request-bottom"><span class="request-origin"${request.sourceRequestId?'':' hidden'}>独立重发</span><div class="model-flow" aria-label="请求模型到实际模型"><span class="requested-model">${escape(request.model)}</span><span class="model-arrow" aria-hidden="true">→</span><span class="actual-model">${escape(request.actualModel)}</span></div><span class="request-route" title="${escape(request.routeName||'未知')}">请求线路：${escape(request.routeName||'未知')}</span><span class="request-provider" title="${escape(request.provider)}">${escape(request.provider)}</span><span class="credential" title="${escape(request.keyName)}"><span class="meta-label">Key</span><span class="key-value">${escape(request.keyMasked)}</span></span><span class="retry-count ${request.retries?'has-retries':''}"><span class="meta-label">重试</span><span class="retry-value">${request.retries}</span><span class="meta-label">次</span></span><button class="copy-inline request-copy-id" data-copy-id="${escape(request.id)}" title="复制请求 ID：${escape(request.id)}" aria-label="复制请求 ${escape(request.id.slice(0,8))} 的 ID"><svg class="icon"><use href="#i-copy"/></svg></button><button class="request-detail-trigger" aria-label="查看请求上下文与重试记录" aria-haspopup="dialog" aria-controls="requestDetailDialog">详情<svg class="icon"><use href="#i-chevron"/></svg></button></div><p class="request-error"${request.error?'':' hidden'}>${escape(request.error||'')}</p></li>`;}
   function updateRequestItem(item,request){
-    setDetailText(item.querySelector('.request-message-preview'),requestTitle(request));
+    const preview=item.querySelector('.request-message-preview'),title=requestTitle(request);
+    setDetailText(preview,title);if(preview.title!==title)preview.title=title;
     setDetailText(item.querySelector('.request-route'),'请求线路：'+(request.routeName||'未知'));
     item.querySelector('.request-route').title=request.routeName||'未知';
     item.querySelector('.request-origin').hidden=!request.sourceRequestId;
@@ -422,41 +499,33 @@
     const error=item.querySelector('.request-error');error.hidden=!request.error;setDetailText(error,request.error||'');
   }
   function renderRequests(full=true){
-    const visible=state.requests.filter(requestMatches),groupOrder=new Map();
-    for(const request of visible){
-      const key=messageGroupKey(request),rank=groupOrder.get(key)||{running:false,updated:0,newestRunning:null};
-      if(request.status==='running'){
-        rank.running=true;
-        if(!rank.newestRunning||compareRequestStart(request,rank.newestRunning)<0)rank.newestRunning=request;
-      }
-      rank.updated=Math.max(rank.updated,requestOrder.get(request)||0);groupOrder.set(key,rank);
+    const groups=new Map(),runningGroups=[],endedGroups=[];
+    for(const request of state.requests){const key=messageGroupKey(request);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(request);}
+    for(const members of groups.values()){
+      if(!members.some(requestMatches))continue;
+      members.sort((a,b)=>{
+        if((a.status==='running')!==(b.status==='running'))return a.status==='running'?-1:1;
+        return a.status==='running'?compareRequestStart(a,b):(requestOrder.get(b)||0)-(requestOrder.get(a)||0);
+      });
+      (members[0].status==='running'?runningGroups:endedGroups).push(members);
     }
-    visible.sort((a,b)=>{
-      const keyA=messageGroupKey(a),keyB=messageGroupKey(b);
-      if(keyA!==keyB){
-        const rankA=groupOrder.get(keyA),rankB=groupOrder.get(keyB);
-        if(state.filter==='all'&&rankA.running!==rankB.running)return rankA.running?-1:1;
-        if(rankA.running&&rankB.running)return compareRequestStart(rankA.newestRunning,rankB.newestRunning);
-        return rankB.updated-rankA.updated;
-      }
-      if(state.filter==='all'&&(a.status==='running')!==(b.status==='running'))return a.status==='running'?-1:1;
-      if(a.status==='running'&&b.status==='running')return compareRequestStart(a,b);
-      return (requestOrder.get(b)||0)-(requestOrder.get(a)||0);
-    });
-    const rows=$('requestRows');
-    renderGroupedRows(rows,visible,requestGroups,request=>request,'request-item',requestMarkup,(item,request,created)=>{
+    runningGroups.sort((a,b)=>compareRequestStart(a[0],b[0]));
+    endedGroups.sort((a,b)=>(requestOrder.get(b[0])||0)-(requestOrder.get(a[0])||0));
+    const running=runningGroups.flat(),finished=endedGroups.flat();
+    const update=(item,request,created)=>{
       if(!created&&(full||dirtyRequests.has(request.id)))updateRequestItem(item,request);
-    });
-    $('requestEmpty').hidden=visible.length>0;
+    };
+    renderGroupedRows($('runningRequestRows'),running,requestGroups,request=>request,'request-item',requestMarkup,update);
+    renderGroupedRows($('finishedRequestRows'),finished,finishedGroups,request=>request,'request-item',requestMarkup,update);
+    $('requestEmpty').hidden=running.length>0;
+    $('finishedRequestEmpty').hidden=finished.length>0;
     renderCounts();
-    document.querySelectorAll('[data-filter]').forEach(button=>{const active=button.dataset.filter===state.filter;button.classList.toggle('active',active);button.setAttribute('aria-pressed',String(active));});
     const updated=new Date(state.updatedAt);$('requestFoot').textContent=`更新于 ${updated.toLocaleTimeString('zh-CN',{hour12:false})}.${String(updated.getMilliseconds()).padStart(3,'0')}`;
   }
   function renderCounts(){
     const running=state.requests.filter(request=>request.status==='running').length;
-    setDetailText($('countAll'),state.requests.length);setDetailText($('countRunning'),running);
-    setDetailText($('countCompleted'),state.requests.filter(request=>request.status==='completed').length);
-    setDetailText($('countFailed'),state.requests.filter(request=>request.status==='failed'||request.status==='interrupted').length);
+    const activeKeys=new Set(state.requests.filter(request=>request.status==='running').map(messageGroupKey));
+    setDetailText($('countAll'),state.requests.filter(request=>!activeKeys.has(messageGroupKey(request))).length);setDetailText($('countRunning'),running);
     setDetailText($('navCount'),running);setDetailText($('activeSummary'),running);
   }
   function renderClocks(){
@@ -540,10 +609,9 @@
   $('cancelConfirm').addEventListener('click',()=>{$('confirmDialog').close();state.pending=null;});
   $('confirmDialog').addEventListener('cancel',()=>{state.pending=null;});
   $('acceptConfirm').addEventListener('click',()=>{const action=state.pending;state.pending=null;$('confirmDialog').close();if(action==='stop')stop();else if(action==='restart')restart();});
-  document.querySelectorAll('[data-filter]').forEach(button=>button.addEventListener('click',()=>{state.filter=button.dataset.filter;renderRequests();}));
   $('requestSearch').addEventListener('input',event=>{state.query=event.target.value.trim().toLowerCase();renderRequests();});
   $('requestRows').addEventListener('click',event=>{
-    if(toggleRequestGroup(event,requestGroups,renderRequests))return;
+    if(toggleRequestGroup(event,event.target.closest('#finishedRequestRows')?finishedGroups:requestGroups,renderRequests))return;
     const copyButton=event.target.closest('[data-copy-url], [data-copy-id]');
     if(copyButton){if(copyButton.hasAttribute('data-copy-url'))copy(copyButton.dataset.copyUrl,'URL 已复制');else copy(copyButton.dataset.copyId,'请求 ID 已复制');return;}
     if(!event.target.closest('.request-detail-trigger')&&window.getSelection()?.toString())return;
@@ -557,7 +625,7 @@
     button.addEventListener('keydown',event=>{
       if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
       event.preventDefault();
-      const tabs=['context','attempts','edit'],index=tabs.indexOf(detailView.tab);
+      const tabs=['context','attempts',...($('detailEditTab').hidden?[]:['edit'])],index=Math.max(0,tabs.indexOf(detailView.tab));
       selectDetailTab(event.key==='Home'?tabs[0]:event.key==='End'?tabs.at(-1):tabs[(index+(event.key==='ArrowRight'?1:tabs.length-1))%tabs.length],true);
     });
   });
@@ -574,6 +642,7 @@
   $('copyRequestDetail').addEventListener('click',copyRequestDetail);
   $('editAndReplay').addEventListener('click',()=>selectDetailTab('edit',true));
   $('sendReplay').addEventListener('click',submitReplay);
+  $('interruptRequest').addEventListener('click',interruptRequest);
   $('viewSourceRequest').addEventListener('click',viewSourceRequest);
   $('resetReplay').addEventListener('click',()=>{const draft=detailView.draft;if(!draft)return;ServiceManagerReplay.reset(draft);renderReplay();toast('已恢复原始上下文');});
   $('undoReplayDelete').addEventListener('click',()=>{const draft=detailView.draft;if(!draft)return;const id=draft.removed.at(-1)?.item.id;ServiceManagerReplay.undo(draft);renderReplay();$('replayMessages').querySelector('[data-replay-toggle="'+id+'"]')?.focus({preventScroll:true});});
@@ -603,11 +672,17 @@
   $('historyRetentionUnit').addEventListener('change',()=>{$('historyRetentionValue').max=$('historyRetentionUnit').value==='hours'?8760:365;});
   $('historySearch').addEventListener('input',event=>{historyState.query=event.target.value.trim().toLowerCase();renderHistory();});
   $('historyRows').addEventListener('click',event=>{
+    const remove=event.target.closest('.history-delete');if(remove){confirmHistoryDelete(remove);return;}
     if(toggleRequestGroup(event,historyGroups,renderHistory))return;
     const button=event.target.closest('.history-open');if(!button)return;
     const record=historyState.records.find(item=>item.id===button.closest('.history-item').dataset.id);
-    if(record)openRequestDetail(record.id,button,record);
+    if(record)openHistoryDetail(record,button);
   });
+  $('cancelHistoryDelete').addEventListener('click',()=>{if(!historyState.busy)$('historyDeleteDialog').close();});
+  $('acceptHistoryDelete').addEventListener('click',deleteHistoryGroup);
+  $('historyDeleteDialog').addEventListener('cancel',event=>{if(historyState.busy)event.preventDefault();});
+  $('historyDeleteDialog').addEventListener('close',()=>{const opener=historyDelete.opener;historyDelete.ids=[];historyDelete.opener=null;if(opener?.isConnected)opener.focus({preventScroll:true});else $('historySearch').focus({preventScroll:true});});
+  document.addEventListener('contextmenu',event=>event.preventDefault());
   document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){scheduleRender();renderClocks();if(historyState.ready&&activePage==='historyPage')refreshHistory();}});
   $('pauseLogs').addEventListener('click',()=>{state.paused=!state.paused;state.unread=0;renderLogs();});$('jumpToLatest').addEventListener('click',()=>{state.paused=false;state.unread=0;renderLogs();});
   $('errorOnly').addEventListener('click',()=>{state.errorsOnly=!state.errorsOnly;state.unread=0;renderLogs();});
@@ -620,7 +695,7 @@
     const previous=state.service;
     serviceInfo=info;state.service=info.service;state.uptime=info.uptime;state.pid=info.pid;
     uptimeBase=state.uptime;uptimeAnchor=performance.now();serviceDirty=true;scheduleRender();
-    if(previous!==state.service&&$('requestDetailDialog').open&&detailView.tab==='edit'&&detailView.draft)renderReplaySummary();
+    if(previous!==state.service&&$('requestDetailDialog').open)renderRequestActions();
   }
   function applyRecord(record){
     let request=state.requests.find(item=>item.id===record.id);

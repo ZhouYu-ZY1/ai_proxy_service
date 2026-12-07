@@ -321,6 +321,9 @@ async def _message_single_stream_open(
             first_chunks, stream_iter, has_output = await _prefetch_stream_until_output(
                 response, request, "anthropic",
             )
+        except asyncio.CancelledError:
+            await upstream_cm.__aexit__(None, None, None)
+            raise
         except StreamIdleTimeout:
             await upstream_cm.__aexit__(None, None, None)
             if attempt < retry_attempts:
@@ -415,11 +418,12 @@ async def _strategy_concurrent_normal(request, payloads, path, configs):
         for t in tasks:
             if not t.done():
                 t.cancel()
-        for t in tasks:
-            try:
-                await t
-            except (asyncio.CancelledError, Exception):
-                pass
+        cleanup = asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
 
     auto_switch = is_message_auto_switch_enabled()
     if winner is None and auto_switch and len(configs) > 2:
@@ -497,7 +501,7 @@ async def _strategy_concurrent_stream(request, payloads, path, configs, *, api_t
     winner_config = None
     winner_payload = None
     errors = []
-    to_close = []
+    completed = False
     try:
         for coro in asyncio.as_completed(tasks):
             sr = await coro
@@ -507,26 +511,40 @@ async def _strategy_concurrent_stream(request, payloads, path, configs, *, api_t
                 winner_status = sr.status
                 winner_config = {"slot": sr.slot, "provider_id": sr.provider_id, "base_url": sr.base_url}
                 winner_payload = {"model": sr.model}
-            elif sr.upstream_cm is not None:
-                to_close.append(sr.upstream_cm)
-            else:
+            elif sr.upstream_cm is None:
                 errors.append(Response(status_code=sr.status, content=b"", media_type="application/json") if sr.status else HTTPException(status_code=502, detail="Stream open failed"))
             if winner_cm is not None:
                 break
+        completed = True
     finally:
         for t in tasks:
             if not t.done():
                 t.cancel()
-        for t in tasks:
-            try:
-                await t
-            except (asyncio.CancelledError, Exception):
-                pass
-        for cm in to_close:
-            try:
-                await cm.__aexit__(None, None, None)
-            except Exception:
-                pass
+        closed = set()
+
+        async def close_streams():
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                cm = result.upstream_cm if isinstance(result, StreamResult) else None
+                if cm is None or (completed and cm is winner_cm) or id(cm) in closed:
+                    continue
+                closed.add(id(cm))
+                try:
+                    await cm.__aexit__(None, None, None)
+                except Exception:
+                    pass
+
+        cleanup = asyncio.create_task(close_streams())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            # A winner still belongs to this strategy until cleanup finishes and it returns.
+            completed = False
+            await cleanup
+            # Cleanup may already have skipped the winner before cancellation was delivered.
+            if winner_cm is not None and id(winner_cm) not in closed:
+                await winner_cm.__aexit__(None, None, None)
+            raise
 
     auto_switch = is_message_auto_switch_enabled()
     if winner_cm is None and auto_switch and len(configs) > 2:

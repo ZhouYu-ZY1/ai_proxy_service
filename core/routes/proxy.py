@@ -1,4 +1,5 @@
 import logging
+from functools import wraps
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
@@ -29,6 +30,17 @@ from core.forward.auth import set_access_key_audit, verify_general_auth
 logger = logging.getLogger("ai_proxy_service")
 
 router = APIRouter()
+
+
+def _editable_chat(handler):
+    """The desktop worker may replace execution; ordinary service calls run directly."""
+    @wraps(handler)
+    async def run(request: Request, *args, **kwargs):
+        control = getattr(request.state, 'desktop_edit', None)
+        if control is None:
+            return await handler(request, *args, **kwargs)
+        return await control.run(lambda current: handler(current, *args, **kwargs), request)
+    return run
 
 
 def _active_provider_stream_config() -> list[dict]:
@@ -126,6 +138,7 @@ async def list_models(authorization: str = Header(default=""), x_api_key: str = 
 
 
 @router.post("/v1/chat/completions")
+@_editable_chat
 async def chat_completions(request: Request, authorization: str = Header(default="")):
     access_key = verify_openai_auth(authorization)
     set_access_key_audit(request, access_key)
@@ -174,6 +187,7 @@ async def chat_completions(request: Request, authorization: str = Header(default
 
 
 @router.post("/v1/responses")
+@_editable_chat
 async def responses(request: Request, authorization: str = Header(default="")):
     access_key = verify_openai_auth(authorization)
     set_access_key_audit(request, access_key)
@@ -222,6 +236,7 @@ async def responses(request: Request, authorization: str = Header(default="")):
 
 
 @router.post("/v1/messages")
+@_editable_chat
 async def messages(request: Request, x_api_key: str = Header(default=""), authorization: str = Header(default="")):
     access_key = verify_anthropic_auth(x_api_key, authorization)
     set_access_key_audit(request, access_key)

@@ -53,7 +53,7 @@ class ServiceController(QObject):
         self.logs = []
         self.tracked = {}
         self.saved_at = {}
-        self.history_enabled = self.store.load()['config']['enabled']
+        self.history_enabled = self.store.load(summary=True)['config']['enabled']
         self.service = 'stopped'
         self.error = ''
         self.healthy = False
@@ -326,25 +326,48 @@ class ServiceController(QObject):
 
     def expire_history(self):
         try:
-            self.store.load()
+            self.store.load(summary=True)
             self.send_event('history-changed', None)
         except Exception as exc:
             self.log('ERROR', f'清理过期请求失败：{exc}')
 
     def configure_history(self, config):
-        result = self.store.configure(config)
+        result = self.store.configure(config, summary=True)
         self.history_enabled = result['config']['enabled']
         if not self.history_enabled:
             self.tracked.clear()
         return public_history(result)
 
+    def delete_history(self, payload):
+        request_ids = payload.get('ids')
+        deleted = self.store.delete(request_ids)
+        # Existing streams continue in the monitor without recreating deleted history.
+        for request_id in request_ids:
+            self.tracked.pop(request_id, None)
+            self.saved_at.pop(request_id, None)
+        self.send_event('history-changed', None)
+        return {**public_history(self.store.load(summary=True)), 'deletedCount': deleted}
+
     def replay(self, command_id, payload):
         if self.service != 'running':
             raise ValueError('请先启动服务。')
         source_id = payload.get('sourceId')
-        source = self.records.get(source_id) or self.store.find(source_id)
+        source = self.records.get(source_id)
         if not source:
-            raise ValueError('原请求已不在实时列表或历史保留期限内。')
-        command = {'command': 'replay', 'id': command_id, 'source': source, 'messages': payload.get('messages')}
+            raise ValueError('原请求已不在实时列表，历史请求无法编辑重发。')
+        if source.get('status') != 'running' or not source.get('replayable'):
+            raise ValueError(source.get('replayReason') or '原请求已结束或已开始输出，无法编辑重发。')
+        command = {'command': 'replay', 'id': command_id, 'sourceId': source_id, 'messages': payload.get('messages')}
+        self.pending_commands.add(command_id)
+        self.process.write((json.dumps(command, ensure_ascii=False) + '\n').encode('utf-8'))
+
+    def interrupt(self, command_id, payload):
+        if self.service != 'running':
+            raise ValueError('服务未运行。')
+        request_id = payload.get('requestId')
+        record = self.records.get(request_id)
+        if not record or record.get('status') != 'running':
+            raise ValueError('原请求已结束或不在实时列表，无法中断。')
+        command = {'command': 'interrupt', 'id': command_id, 'requestId': request_id}
         self.pending_commands.add(command_id)
         self.process.write((json.dumps(command, ensure_ascii=False) + '\n').encode('utf-8'))

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import httpx
@@ -53,6 +54,12 @@ def upstream_server():
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             received.append(body)
+            if any(item['role'] == 'user' and item['content'] == 'wait for edit' for item in display_messages(body)):
+                self.send_response(429)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"error":"waiting for manual control"}')
+                return
             if self.path == '/v1/messages':
                 if self.headers.get('anthropic-version') != '2023-06-01' or self.headers.get('anthropic-beta') != 'test-beta':
                     self.send_response(400)
@@ -70,6 +77,20 @@ def upstream_server():
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
                 self.wfile.write(b'{"error":"retry test"}')
+                return
+            if self.path == '/v1/responses':
+                reply = {'id': 'resp-test', 'status': 'completed', 'output': [{'type': 'message', 'role': 'assistant',
+                         'content': [{'type': 'output_text', 'text': 'hello desktop'}]}],
+                         'usage': {'input_tokens': 5, 'output_tokens': 9, 'total_tokens': 14}}
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream' if body.get('stream') else 'application/json')
+                self.end_headers()
+                raw = json.dumps({'type': 'response.completed', 'response': reply} if body.get('stream') else reply).encode()
+                if body.get('stream'):
+                    self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"hello desktop"}\n\n')
+                    self.wfile.write(b'data: ' + raw + b'\n\n')
+                else:
+                    self.wfile.write(raw)
                 return
             if body.get('stream'):
                 self.send_response(200)
@@ -97,7 +118,7 @@ def upstream_server():
         thread.join(timeout=3)
 
 
-def seed_service_data(directory, port):
+def seed_service_data(directory, port, retry_attempts=2):
     from core import storage
     with patch.multiple(storage, DATA_DIR=directory, DATABASE_PATH=directory/'ai_proxy.db',
                         CONFIG_JSON_PATH=directory/'config.json', USAGE_JSON_PATH=directory/'usage.json'):
@@ -105,14 +126,71 @@ def seed_service_data(directory, port):
         config = storage.load_config()
         config['providers'] = [{'id': 'test', 'name': 'Local test provider', 'base_url': f'http://127.0.0.1:{port}',
                                 'keys': [{'key': 'sk-desktop-test-only', 'remark': 'Test key'}]}]
-        config['active_openai_providers'] = [{'provider_id': 'test', 'model': 'actual-model', 'retry_attempts': 2, 'timeout_seconds': 5}]
-        config['active_anthropic_providers'] = [{'provider_id': 'test', 'model': 'actual-model', 'retry_attempts': 1, 'timeout_seconds': 5}]
+        config['active_openai_providers'] = [{'provider_id': 'test', 'model': 'actual-model', 'retry_attempts': retry_attempts, 'timeout_seconds': 5}]
+        config['active_anthropic_providers'] = [{'provider_id': 'test', 'model': 'actual-model', 'retry_attempts': retry_attempts, 'timeout_seconds': 5}]
         config['message_concurrent_enabled'] = False
         config['message_non_stream_enabled'] = True
         storage.save_config(config)
 
 
 class HistoryTests(unittest.TestCase):
+    def test_summary_history_excludes_bulk_context_and_detail_loads_one_full_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = HistoryStore(Path(directory) / 'history.db')
+            store.configure({'enabled': True, 'value': 1, 'unit': 'days'}, now=1000)
+            messages = [{'role': 'user', 'content': 'earlier'}, {'role': 'system', 'content': 'context' * 200000},
+                        {'role': 'user', 'content': 'first'}, {'role': 'assistant', 'content': 'reply' * 100000},
+                        {'role': 'user', 'content': 'latest'}]
+            record = {'id': 'one', 'messages': messages, 'status': 'completed', 'response': 'result' * 100000,
+                      'tokens': 10, 'elapsed': 2, 'retries': 0, 'model': 'x', 'actualModel': 'y', 'rawBody': {'private': 'data'}}
+            store.capture(record, now=1000)
+            result = store.load(now=2000, summary=True)
+            self.assertLess(len(json.dumps(result)), 5000)
+            self.assertTrue(result['records'][0]['summary'])
+            self.assertEqual(result['records'][0]['snapshot']['messages'], [messages[2], messages[4]])
+            self.assertNotIn('response', result['records'][0]['snapshot'])
+            self.assertEqual(store.detail('one', now=2000)['snapshot'], record)
+            self.assertIsNone(store.detail('one', now=86401000))
+            self.assertIsNone(store.detail("one' OR 1=1 --", now=2000))
+
+    def test_legacy_history_summary_migration_preserves_full_snapshot(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'history.db'
+            record = {'id': 'legacy', 'status': 'completed', 'messages': [{'role': 'user', 'content': 'original'}], 'response': 'full reply'}
+            with sqlite3.connect(path) as db:
+                db.execute('CREATE TABLE requests (id TEXT PRIMARY KEY,captured INTEGER NOT NULL,saved INTEGER NOT NULL,snapshot TEXT NOT NULL)')
+                db.execute('INSERT INTO requests VALUES(?,?,?,?)', ('legacy', 1000, 1000, json.dumps(record)))
+            db.close()
+            store = HistoryStore(path)
+            result = store.load(now=2000, summary=True)
+            self.assertEqual(result['records'][0]['snapshot']['messages'], record['messages'])
+            self.assertEqual(store.detail('legacy', now=2000)['snapshot'], record)
+            self.assertEqual(HistoryStore(path).load(now=2000, summary=True), result)
+
+    def test_delete_selected_history_persists_and_preserves_other_records_and_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'history.db'
+            store = HistoryStore(path)
+            config = {'enabled': True, 'value': 7, 'unit': 'days'}
+            store.configure(config, now=1000)
+            for request_id in ['one', "two' OR 1=1 --", 'other']:
+                store.capture({'id': request_id, 'status': 'completed'}, now=1000)
+            self.assertEqual(store.delete(['one', "two' OR 1=1 --", 'one']), 2)
+            result = HistoryStore(path).load(now=2000)
+            self.assertEqual([record['id'] for record in result['records']], ['other'])
+            self.assertEqual(result['config'], config)
+
+    def test_delete_invalid_selection_leaves_history_intact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = HistoryStore(Path(directory) / 'history.db')
+            store.configure({'enabled': True, 'value': 1, 'unit': 'days'}, now=1000)
+            store.capture({'id': 'one', 'status': 'completed'}, now=1000)
+            for invalid in [None, [], 'one', ['one', 1], [''], [True]]:
+                with self.subTest(selection=invalid), self.assertRaises(ValueError):
+                    store.delete(invalid)
+            self.assertEqual(len(store.load(now=2000)['records']), 1)
+
     def test_disabled_by_default_retention_and_no_backfill(self):
         with tempfile.TemporaryDirectory() as directory:
             store = HistoryStore(Path(directory) / 'history.db')
@@ -288,10 +366,126 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WorkerIntegrationTests(unittest.TestCase):
-    def test_anthropic_replay_preserves_required_protocol_headers(self):
+    @contextmanager
+    def live_worker(self, directory):
+        port = free_port()
+        process = subprocess.Popen([sys.executable, '-u', '-m', 'desktop.worker', '--host', '127.0.0.1', '--port', str(port), '--service-data-dir', directory],
+                                   cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, encoding='utf-8')
+        events, errors, seen = queue.Queue(), [], []
+        def read_events():
+            emit = expand_events(events.put)
+            for line in process.stdout:
+                emit(json.loads(line))
+        def read_errors():
+            errors.extend(process.stderr)
+        readers = [threading.Thread(target=read_events, daemon=True), threading.Thread(target=read_errors, daemon=True)]
+        for reader in readers:
+            reader.start()
+        def until(predicate):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                try:
+                    event = events.get(timeout=.1)
+                except queue.Empty:
+                    if process.poll() is not None:
+                        self.fail('Worker exited: ' + ''.join(errors))
+                    continue
+                seen.append(event)
+                if predicate(event):
+                    return event
+            self.fail('Timed out waiting for live request event: ' + repr(seen[-5:]))
+        def command(value):
+            process.stdin.write(json.dumps(value) + '\n')
+            process.stdin.flush()
+        try:
+            until(lambda event: event['type'] == 'ready')
+            yield port, command, until, seen
+        finally:
+            if process.poll() is None:
+                command({'command': 'stop'})
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            for reader in readers:
+                reader.join(timeout=2)
+            process.stdin.close()
+            process.stdout.close()
+            process.stderr.close()
+
+    def test_live_edit_openai_stream_normal_and_responses_return_on_original_connection(self):
+        from core.config import PROXY_API_KEY
+        for path in ('/v1/chat/completions', '/v1/responses'):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream), tempfile.TemporaryDirectory() as directory, upstream_server() as (upstream_port, received):
+                    seed_service_data(Path(directory), upstream_port, retry_attempts=50)
+                    with self.live_worker(directory) as (port, command, until, seen), ThreadPoolExecutor(max_workers=1) as pool:
+                        body = {'model': 'openai-high', 'stream': stream,
+                                'messages' if path.endswith('completions') else 'input': [{'role': 'user', 'content': 'wait for edit'}]}
+                        original = pool.submit(httpx.post, f'http://127.0.0.1:{port}{path}', headers={'authorization': f'Bearer {PROXY_API_KEY}'}, json=body, timeout=12, trust_env=False)
+                        source = until(lambda event: event['type'] == 'request' and event['data'].get('replayable') and bool(event['data']['attempts']))['data']
+                        edited = copy.deepcopy(source['messages'])
+                        edited[-1]['content'] = 'edited title'
+                        command({'id': 'live-edit', 'command': 'replay', 'sourceId': source['id'], 'messages': edited})
+                        record = until(lambda event: event['type'] == 'request' and event['data']['status'] != 'running')['data']
+                        response = original.result(timeout=12)
+                        self.assertEqual(response.status_code, 200)
+                        self.assertIn('hello', response.text)
+                        self.assertEqual(record['id'], source['id'])
+                        self.assertEqual(record['status'], 'completed', record['error'])
+                        self.assertFalse(record['replayable'])
+                        self.assertEqual(record['messages'][-1]['content'], 'edited title')
+                        self.assertTrue(any('人工编辑重发终止' in attempt['reason'] for attempt in record['attempts']))
+                        self.assertEqual({event['data']['id'] for event in seen if event['type'] == 'request'}, {source['id']})
+                        self.assertEqual(display_messages(received[-1])[-1]['content'], 'edited title')
+
+    def test_worker_interrupt_stops_retries_and_other_request_completes(self):
+        from core.config import PROXY_API_KEY
+        with tempfile.TemporaryDirectory() as directory, upstream_server() as (upstream_port, received):
+            seed_service_data(Path(directory), upstream_port, retry_attempts=50)
+            with self.live_worker(directory) as (port, command, until, seen), ThreadPoolExecutor(max_workers=1) as pool:
+                body = {'model': 'openai-high', 'messages': [{'role': 'user', 'content': 'wait for edit'}]}
+                headers = {'authorization': f'Bearer {PROXY_API_KEY}'}
+                original = pool.submit(httpx.post, f'http://127.0.0.1:{port}/v1/chat/completions', headers=headers, json=body, timeout=12, trust_env=False)
+                source = until(lambda event: event['type'] == 'request' and event['data'].get('replayable') and bool(event['data']['attempts']))['data']
+                command({'id': 'stop-one', 'command': 'interrupt', 'requestId': source['id']})
+                record = until(lambda event: event['type'] == 'request' and event['data']['status'] == 'interrupted')['data']
+                response = original.result(timeout=12)
+                self.assertEqual(response.status_code, 499)
+                self.assertEqual(response.json()['error']['code'], 'request_interrupted')
+                self.assertIn('手动中断', record['error'])
+                count = len(received)
+                command({'id': 'cannot-restart', 'command': 'replay', 'sourceId': source['id'], 'messages': source['messages']})
+                result = until(lambda event: event['type'] == 'result' and event['id'] == 'cannot-restart')
+                self.assertIn('结束', result['error'])
+                self.assertEqual(len(received), count)
+                followup = httpx.post(f'http://127.0.0.1:{port}/v1/chat/completions', headers=headers,
+                                      json={'model': 'openai-high', 'messages': [{'role': 'user', 'content': 'another request'}]}, timeout=10, trust_env=False)
+                self.assertEqual(followup.status_code, 200)
+
+    def test_worker_interrupt_ends_original_stream_after_output_has_started(self):
         from core.config import PROXY_API_KEY
         with tempfile.TemporaryDirectory() as directory, upstream_server() as (upstream_port, received):
             seed_service_data(Path(directory), upstream_port)
+            with self.live_worker(directory) as (port, command, until, seen), ThreadPoolExecutor(max_workers=1) as pool:
+                original = pool.submit(httpx.post, f'http://127.0.0.1:{port}/v1/chat/completions',
+                                       headers={'authorization': f'Bearer {PROXY_API_KEY}'},
+                                       json={'model': 'openai-high', 'messages': [{'role': 'user', 'content': 'stream'}], 'stream': True}, timeout=12, trust_env=False)
+                source = until(lambda event: event['type'] == 'request' and event['data']['status'] == 'running' and bool(event['data']['response']))['data']
+                command({'id': 'stop-stream', 'command': 'interrupt', 'requestId': source['id']})
+                record = until(lambda event: event['type'] == 'request' and event['data']['status'] == 'interrupted')['data']
+                response = original.result(timeout=12)
+                self.assertIn('hello', response.text)
+                self.assertIn('request_interrupted', response.text)
+                self.assertNotIn('[DONE]', response.text)
+                self.assertEqual(record['id'], source['id'])
+
+    def test_anthropic_live_replay_returns_to_original_client_and_preserves_protocol_headers(self):
+        from core.config import PROXY_API_KEY
+        with tempfile.TemporaryDirectory() as directory, upstream_server() as (upstream_port, received):
+            seed_service_data(Path(directory), upstream_port, retry_attempts=50)
             port = free_port()
             process = subprocess.Popen([sys.executable, '-u', '-m', 'desktop.worker', '--host', '127.0.0.1', '--port', str(port), '--service-data-dir', directory],
                                        cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -315,16 +509,20 @@ class WorkerIntegrationTests(unittest.TestCase):
                 self.fail('Timed out waiting for Anthropic replay')
             try:
                 until(lambda event: event['type'] == 'ready')
-                body = {'model': 'claude-high', 'system': 'keep system', 'max_tokens': 100, 'messages': [{'role': 'user', 'content': 'original'}]}
-                response = httpx.post(f'http://127.0.0.1:{port}/v1/messages', headers={'x-api-key': PROXY_API_KEY, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'test-beta'},
-                                      json=body, timeout=10, trust_env=False)
+                body = {'model': 'claude-high', 'system': 'keep system', 'max_tokens': 100, 'messages': [{'role': 'user', 'content': 'wait for edit'}]}
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    original = pool.submit(httpx.post, f'http://127.0.0.1:{port}/v1/messages', headers={'x-api-key': PROXY_API_KEY, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'test-beta'},
+                                           json=body, timeout=10, trust_env=False)
+                    source = until(lambda event: event['type'] == 'request' and event['data'].get('replayable') and len(event['data']['attempts']) >= 1)['data']
+                    edited = copy.deepcopy(source['messages'])
+                    edited[-1]['content'] = 'edited'
+                    process.stdin.write(json.dumps({'id': 'anthropic-replay', 'command': 'replay', 'sourceId': source['id'], 'messages': edited}) + '\n')
+                    process.stdin.flush()
+                    result = until(lambda event: event['type'] == 'request' and event['data']['id'] == source['id'] and event['data']['status'] != 'running')['data']
+                    response = original.result(timeout=10)
                 self.assertEqual(response.status_code, 200)
-                source = until(lambda event: event['type'] == 'request' and event['data']['status'] == 'completed')['data']
-                edited = copy.deepcopy(source['messages'])
-                edited[-1]['content'] = 'edited'
-                process.stdin.write(json.dumps({'id': 'anthropic-replay', 'command': 'replay', 'source': source, 'messages': edited}) + '\n')
-                process.stdin.flush()
-                result = until(lambda event: event['type'] == 'request' and event['data'].get('sourceRequestId') == source['id'] and event['data']['status'] != 'running')['data']
+                self.assertEqual(response.json()['content'][0]['text'], 'anthropic reply')
+                self.assertEqual(result['id'], source['id'])
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['response'], 'anthropic reply')
                 self.assertEqual(received[-1]['system'], 'keep system')
@@ -343,7 +541,7 @@ class WorkerIntegrationTests(unittest.TestCase):
                 process.stderr.close()
                 thread.join(timeout=2)
 
-    def test_real_service_retry_stream_and_independent_replay(self):
+    def test_real_service_retry_stream_and_reject_replay_after_completion(self):
         from core.config import PROXY_API_KEY
         with tempfile.TemporaryDirectory() as directory, upstream_server() as (upstream_port, received):
             path = Path(directory)
@@ -390,14 +588,14 @@ class WorkerIntegrationTests(unittest.TestCase):
                 self.assertEqual([item['status'] for item in source['attempts']], ['failed', 'completed'])
                 edited = copy.deepcopy(source['messages'])
                 edited[-1]['content'] = 'edited title'
-                process.stdin.write(json.dumps({'id': 'replay-1', 'command': 'replay', 'source': source, 'messages': edited}) + '\n')
+                self.assertFalse(source['replayable'])
+                count = len(received)
+                process.stdin.write(json.dumps({'id': 'replay-1', 'command': 'replay', 'sourceId': source['id'], 'messages': edited}) + '\n')
                 process.stdin.flush()
-                replay = until(lambda event: event['type'] == 'request' and event['data'].get('sourceRequestId') == source['id'] and event['data']['status'] == 'completed')['data']
-                self.assertNotEqual(replay['id'], source['id'])
-                self.assertEqual(replay['messages'][0]['content'], 'keep hidden')
-                self.assertEqual(replay['messages'][-1]['content'], 'edited title')
+                replay = until(lambda event: event['type'] == 'result' and event['id'] == 'replay-1')
+                self.assertIn('结束', replay['error'])
                 self.assertEqual(source['messages'][-1]['content'], 'original title')
-                self.assertEqual(received[-1]['messages'][-1]['content'], 'edited title')
+                self.assertEqual(len(received), count)
                 self.assertTrue(any(event['type'] == 'request' and event['data']['status'] == 'running' and event['data']['response'] for event in seen))
             finally:
                 if process.poll() is None:
