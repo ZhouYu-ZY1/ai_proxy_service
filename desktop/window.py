@@ -43,6 +43,14 @@ class Bridge(QObject):
         self.controller = window.controller
         self.controller.event.connect(self.event)
         self.controller.command_result.connect(self.result)
+        self.history_waiting = []
+        self.controller.history_idle.connect(self.resume_history)
+
+    @Slot()
+    def resume_history(self):
+        waiting, self.history_waiting = self.history_waiting, []
+        for encoded in waiting:
+            self.invoke(encoded)
 
     def result(self, request_id, data, error):
         self.reply.emit(json.dumps({'id': request_id, 'data': json.loads(data), 'error': error}, ensure_ascii=False))
@@ -55,6 +63,10 @@ class Bridge(QObject):
             request_id, method = request['id'], request['method']
             payload = request.get('payload') or {}
             controller = self.controller
+            if method.startswith('history.') and method != 'history.clear' and controller.history_clear is not None:
+                # Defer reads/settings as well: they can otherwise block on the delete lock.
+                self.history_waiting.append(encoded)
+                return
             result = None
             if method == 'snapshot':
                 controller.flush_records()
@@ -78,7 +90,8 @@ class Bridge(QObject):
             elif method == 'history.delete':
                 result = controller.delete_history(payload)
             elif method == 'history.clear':
-                result = controller.clear_history()
+                controller.clear_history(request_id)
+                return
             elif method == 'replay':
                 controller.replay(request_id, payload)
                 return
@@ -117,6 +130,7 @@ class ManagerWindow(ChromeWindow):
         self.exiting = False
         self.controller = ServiceController(data_dir, host, port, service_data_dir)
         self.controller.stopped.connect(self.finish_exit)
+        self.controller.history_idle.connect(self.finish_exit)
         self.controller.service_changed.connect(self.update_tray)
         self.view = QWebEngineView(self)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
@@ -213,7 +227,7 @@ class ManagerWindow(ChromeWindow):
         self.finish_exit()
 
     def finish_exit(self):
-        if self.exiting and self.controller.process.state() == self.controller.process.ProcessState.NotRunning:
+        if self.exiting and self.controller.history_clear is None and self.controller.process.state() == self.controller.process.ProcessState.NotRunning:
             self.tray.hide()
             QApplication.instance().quit()
 

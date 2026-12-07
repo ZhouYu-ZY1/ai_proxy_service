@@ -18,7 +18,7 @@
   async function call(method,payload){
     const bridge=await ready,id=String(++sequence);
     return new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>{pending.delete(id);reject(new Error('操作超时，请查看服务日志后重试。'));},30000);
+      const timer=setTimeout(()=>{pending.delete(id);reject(new Error('操作超时，请查看服务日志后重试。'));},method==='history.clear'?300000:30000);
       pending.set(id,{resolve,reject,timer});
       bridge.invoke(JSON.stringify({id,method,payload}));
     });

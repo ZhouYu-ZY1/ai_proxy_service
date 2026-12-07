@@ -79,6 +79,11 @@
     return clock.base+Math.max(0,now-clock.anchor)/1000;
   }
   function renderGroupedRows(rows,records,view,requestFor,itemClass,markup,update){
+    if(!records.length){
+      if(rows.firstChild)rows.replaceChildren();
+      view.nodes.clear();
+      return;
+    }
     const groups=new Map(),existing=new Map([...rows.querySelectorAll('.'+itemClass)].map(item=>[item.dataset.id,item]));
     for(const record of records){
       const key=messageGroupKey(requestFor(record));
@@ -146,13 +151,18 @@
       if(badge.dataset.status!==request.status){badge.innerHTML=request.status==='running'?'<span class="history-running">记录时生成中</span>':statusMarkup(request);badge.dataset.status=request.status;}
       button.title='查看完整请求 · '+title;button.setAttribute('aria-label','查看历史请求：'+title);
     });
-    rows.querySelectorAll('.history-delete').forEach(button=>{button.disabled=historyState.busy;});
-    $('clearHistory').disabled=!historyState.ready||historyState.busy||!retained.length;
+    renderHistoryControls(retained.length);
     $('historyCount').textContent=historyState.ready?(historyState.query?visible.length+' 条匹配 · 共 '+retained.length+' 条记录':'共 '+retained.length+' 条记录'):'正在读取记录…';
     $('historyEmpty').hidden=visible.length>0;
     const searching=!!historyState.query,enabled=historyState.config.enabled;
     $('historyEmptyTitle').textContent=historyState.error&&!historyState.ready?'本地存储暂不可用':!historyState.ready?'正在读取本地记录':searching?'没有匹配的历史请求':enabled?'暂无历史请求':'历史记录尚未开启';
     $('historyEmptyDescription').textContent=historyState.error&&!historyState.ready?'实时请求监控仍可正常使用。':!historyState.ready?'请稍候。':searching?'试试最后一条用户消息中的其他关键词。':enabled?'收到新的客户端请求后会自动保存。':'开启上方开关后开始保存新请求，已有实时请求不会补存。';
+  }
+  function renderHistoryControls(count=historyState.records.length){
+    const enabled=historyState.config.enabled;
+    $('historyRows').inert=historyState.busy;
+    $('historyRows').setAttribute('aria-busy',String(historyState.busy));
+    $('clearHistory').disabled=!historyState.ready||historyState.busy||!count;
     if(!historyState.busy)$('historyEnabled').checked=enabled;
     $('historyEnabled').disabled=!historyState.ready||historyState.busy;
     $('saveHistorySettings').disabled=!historyState.ready||historyState.busy;
@@ -165,6 +175,7 @@
   }
   function applyHistoryResult(result,updateFields=false){
     historyState.config=result.config;historyState.records=result.records;historyState.ready=true;historyState.error='';
+    if(!result.records.length)historyGroups.expanded.clear();
     if(updateFields){$('historyRetentionValue').value=result.config.value;$('historyRetentionUnit').value=result.config.unit;}
     $('historyRetentionValue').max=result.config.unit==='hours'?8760:365;
     renderHistory();scheduleHistoryExpiry();
@@ -190,12 +201,12 @@
     let checked;
     try{checked=ServiceManagerHistory.validateConfig(config);}catch(error){historyState.error=error.message;renderHistory();return;}
     if(historyState.busy)return;
-    historyState.busy=true;renderHistory();
+    historyState.busy=true;renderHistoryControls();
     try{
       await queueHistoryWork(async()=>applyHistoryResult(await ServiceManagerHistory.configure(checked),true));
       toast(message);
     }catch(error){historyFailure(error);}
-    finally{historyState.busy=false;renderHistory();}
+    finally{historyState.busy=false;renderHistoryControls();}
   }
   function confirmHistoryDelete(button,all=false){
     if(historyState.busy||$('historyDeleteDialog').open)return;
@@ -213,7 +224,10 @@
   async function deleteHistoryRecords(){
     if(historyState.busy||(!historyDelete.all&&!historyDelete.ids.length))return;
     const ids=[...historyDelete.ids],all=historyDelete.all,verb=all?'清空':'删除';
-    historyState.busy=true;renderHistory();
+    // Keep focus in the dialog when disabling its buttons. Otherwise Chromium
+    // searches the large background list for a new focus target and forces layout.
+    $('historyDeleteDialog').focus({preventScroll:true});
+    historyState.busy=true;renderHistoryControls();
     $('cancelHistoryDelete').disabled=true;$('acceptHistoryDelete').disabled=true;
     $('acceptHistoryDelete').textContent='正在'+verb+'…';$('historyDeleteError').hidden=true;
     try{
@@ -222,7 +236,7 @@
     }catch(error){
       $('historyDeleteError').textContent=verb+'未完成：'+(error.message||'请稍后重试。');$('historyDeleteError').hidden=false;
     }finally{
-      historyState.busy=false;renderHistory();
+      historyState.busy=false;renderHistoryControls();
       $('cancelHistoryDelete').disabled=false;$('acceptHistoryDelete').disabled=false;$('acceptHistoryDelete').textContent='确认'+verb;
     }
   }
@@ -678,6 +692,7 @@
   $('historySearch').addEventListener('input',event=>{historyState.query=event.target.value.trim().toLowerCase();renderHistory();});
   $('clearHistory').addEventListener('click',event=>confirmHistoryDelete(event.currentTarget,true));
   $('historyRows').addEventListener('click',event=>{
+    if(historyState.busy)return;
     const remove=event.target.closest('.history-delete');if(remove){confirmHistoryDelete(remove);return;}
     if(toggleRequestGroup(event,historyGroups,renderHistory))return;
     const button=event.target.closest('.history-open');if(!button)return;

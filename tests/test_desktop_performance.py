@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -84,6 +85,84 @@ class ControllerFeedTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 10
+        while not condition() and time.monotonic() < deadline:
+            loop = QEventLoop()
+            QTimer.singleShot(10, loop.quit)
+            loop.exec()
+        self.assertTrue(condition(), 'History operation did not finish')
+
+    def test_clear_history_keeps_gui_and_live_feed_responsive_during_database_lock(self):
+        import sqlite3
+        from desktop.controller import ServiceController
+        from desktop.window import Bridge
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ServiceController(directory, host='127.0.0.1', port=1)
+            controller.configure_history({'enabled': True, 'value': 1, 'unit': 'days'})
+            controller.receive_record({'id': 'old', 'status': 'running', 'response': ''})
+            window = QObject()
+            window.controller = controller
+            bridge = Bridge(window)
+            replies, ticks = [], []
+            bridge.reply.connect(lambda value: replies.append(json.loads(value)))
+            locked, release = threading.Event(), threading.Event()
+
+            def hold_database():
+                db = sqlite3.connect(controller.store.path)
+                try:
+                    db.execute('BEGIN IMMEDIATE')
+                    locked.set()
+                    release.wait(5)
+                    db.rollback()
+                finally:
+                    db.close()
+
+            lock_thread = threading.Thread(target=hold_database)
+            lock_thread.start()
+            self.assertTrue(locked.wait(5))
+            # Safety release also makes this regression fail promptly with the old code.
+            safety = threading.Timer(1, release.set)
+            safety.start()
+            heartbeat = QTimer()
+            heartbeat.setInterval(10)
+            heartbeat.timeout.connect(lambda: ticks.append(time.perf_counter()))
+            heartbeat.start()
+            try:
+                started = time.perf_counter()
+                bridge.invoke(json.dumps({'id': 'clear', 'method': 'history.clear'}))
+                dispatch = time.perf_counter() - started
+                self.assertLess(dispatch, .1, 'Database deletion must not run on the GUI thread')
+                self.assertFalse(replies)
+                bridge.invoke(json.dumps({'id': 'duplicate', 'method': 'history.clear'}))
+                self.assertTrue(next(item for item in replies if item['id'] == 'duplicate')['error'])
+                started = time.perf_counter()
+                controller.receive_record({'id': 'old', 'status': 'completed', 'response': 'old done'})
+                controller.receive_record({'id': 'new', 'status': 'running', 'response': 'first'})
+                controller.receive_record({'id': 'new', 'status': 'completed', 'response': 'new done'})
+                controller.expire_history()
+                bridge.invoke(json.dumps({'id': 'load', 'method': 'history.load'}))
+                self.assertLess(time.perf_counter() - started, .1, 'Concurrent history work must not wait for the delete lock')
+                self.wait_for(lambda: len(ticks) >= 5)
+                self.assertFalse(any(item['id'] == 'clear' for item in replies))
+                release.set()
+                self.wait_for(lambda: any(item['id'] == 'load' for item in replies))
+                result = next(item for item in replies if item['id'] == 'clear')
+                self.assertEqual(result['error'], '')
+                self.assertEqual(result['data']['deletedCount'], 1)
+                loaded = next(item for item in replies if item['id'] == 'load')['data']['records']
+                self.assertEqual([item['id'] for item in loaded], ['new'])
+                self.assertEqual(controller.store.find('new')['response'], 'new done')
+                self.assertEqual(set(controller.records), {'old', 'new'})
+                print(f'\nLocked history clear: dispatch {dispatch * 1000:.1f} ms, GUI heartbeats {len(ticks)}', flush=True)
+            finally:
+                release.set()
+                safety.cancel()
+                lock_thread.join(5)
+                heartbeat.stop()
+                controller.deleteLater()
+                self.app.processEvents()
+
     def test_clear_all_history_keeps_live_requests_without_saving_them_again(self):
         from desktop.controller import ServiceController
         from desktop.window import Bridge
@@ -102,6 +181,7 @@ class ControllerFeedTests(unittest.TestCase):
             replies = []
             bridge.reply.connect(lambda value: replies.append(json.loads(value)))
             bridge.invoke(json.dumps({'id': 'clear-command', 'method': 'history.clear'}))
+            self.wait_for(lambda: bool(replies))
             self.assertEqual(replies[0]['id'], 'clear-command')
             self.assertEqual(replies[0]['error'], '')
             result = replies[0]['data']
@@ -124,15 +204,57 @@ class ControllerFeedTests(unittest.TestCase):
             controller.configure_history({'enabled': True, 'value': 1, 'unit': 'days'})
             controller.receive_record({'id': 'one', 'status': 'running', 'response': '', 'messages': []})
             saved_at = dict(controller.saved_at)
+            replies = []
+            controller.command_result.connect(lambda request_id, data, error: replies.append((request_id, json.loads(data), error)))
             with patch.object(controller.store, 'clear', side_effect=OSError('database unavailable'), create=True):
-                with self.assertRaises(OSError):
-                    controller.clear_history()
+                controller.clear_history('failed')
+                self.wait_for(lambda: bool(replies))
+            self.assertEqual(replies[0], ('failed', None, 'database unavailable'))
             self.assertIn('one', controller.tracked)
             self.assertEqual(controller.saved_at, saved_at)
             self.assertEqual(len(controller.store.load()['records']), 1)
-            self.assertEqual(controller.clear_history()['deletedCount'], 1)
+            controller.clear_history('retry')
+            self.wait_for(lambda: len(replies) == 2)
+            self.assertEqual(replies[1][1]['deletedCount'], 1)
             controller.deleteLater()
             self.app.processEvents()
+
+    def test_failed_background_clear_preserves_updates_and_new_requests(self):
+        from desktop.controller import ServiceController
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ServiceController(directory, host='127.0.0.1', port=1)
+            controller.configure_history({'enabled': True, 'value': 1, 'unit': 'days'})
+            controller.receive_record({'id': 'old', 'status': 'running', 'response': ''})
+            replies, started, release = [], threading.Event(), threading.Event()
+            controller.command_result.connect(lambda request_id, data, error: replies.append((request_id, json.loads(data), error)))
+
+            def fail_clear():
+                started.set()
+                release.wait(5)
+                raise OSError('delete failed')
+
+            try:
+                with patch.object(controller.store, 'clear', side_effect=fail_clear):
+                    controller.clear_history('failed')
+                    self.wait_for(started.is_set)
+                    controller.receive_record({'id': 'old', 'status': 'completed', 'response': 'old final'})
+                    controller.receive_record({'id': 'new', 'status': 'running', 'response': 'first'})
+                    controller.receive_record({'id': 'new', 'status': 'completed', 'response': 'new final'})
+                    release.set()
+                    self.wait_for(lambda: bool(replies))
+                self.assertEqual(replies[0], ('failed', None, 'delete failed'))
+                self.assertEqual(controller.store.find('old')['response'], 'old final')
+                self.assertEqual(controller.store.find('new')['response'], 'new final')
+                self.assertEqual(set(controller.tracked), {'old', 'new'})
+                controller.clear_history('retry')
+                self.wait_for(lambda: len(replies) == 2)
+                self.assertEqual(replies[1][1]['deletedCount'], 2)
+                self.assertEqual(controller.store.load()['records'], [])
+            finally:
+                release.set()
+                self.wait_for(lambda: controller.history_clear is None)
+                controller.deleteLater()
+                self.app.processEvents()
 
     def test_deleted_active_history_is_not_saved_again_by_stream_updates(self):
         from desktop.controller import ServiceController
@@ -424,6 +546,29 @@ class DesktopRenderingTests(unittest.TestCase):
         self.js('testReleaseClear()')
         self.until('!document.getElementById("historyDeleteDialog").open')
         self.assertEqual(self.js('testHistory.length'), 0)
+
+    def test_bulk_history_clear_does_not_repaint_old_rows_and_removes_them_together(self):
+        self.js('''const now=Date.now();for(let i=0;i<1500;i++)testHistory.push({
+          id:String(i),capturedAt:now,savedAt:now,expiresAt:now+60000,
+          snapshot:{...makeRecord(String(i)),status:'completed',messages:[{role:'user',content:'history '+i}]}});
+          document.querySelector('[data-nav="historyPage"]').click();''')
+        self.until('document.querySelectorAll("#historyRows .history-item").length===1500')
+        self.js('''window.historyMutations=[];
+          window.historyObserver=new MutationObserver(items=>historyMutations.push(...items));
+          historyObserver.observe(document.getElementById('historyRows'),{subtree:true,childList:true,attributes:true,
+            attributeFilter:['title','datetime','aria-label','aria-expanded']});
+          testHoldClear=true;document.getElementById('clearHistory').click();
+          performance.mark('clear-start');document.getElementById('acceptHistoryDelete').click();performance.mark('clear-dispatched');''')
+        self.until('Boolean(window.testReleaseClear)')
+        dispatch = self.js('performance.measure("clear-dispatch","clear-start","clear-dispatched").duration')
+        self.assertLess(dispatch, 100, 'Submitting clear must not force layout of the background list')
+        self.assertEqual(self.js('historyMutations.length'), 0, 'Busy state must not render the entire old list again')
+        self.js('historyMutations=[];performance.mark("clear-finish-start");testReleaseClear()')
+        self.until('!document.getElementById("historyDeleteDialog").open')
+        self.assertEqual(self.js('document.getElementById("historyRows").childElementCount'), 0)
+        self.assertEqual(self.js('historyMutations.filter(item=>item.type==="childList").length'), 1,
+                         'Clearing must remove the list in one operation')
+        print(f'\nDesktop history clear (1500 cards): dispatch {dispatch:.1f} ms', flush=True)
 
     def test_collapsed_context_and_editors_load_text_only_when_expanded(self):
         self.js('''window.large=makeRecord();large.messages=Array.from({length:600},(_,i)=>({role:i%2?'user':'assistant',content:'message-'+i+' '+ '上下文内容'.repeat(800)}));

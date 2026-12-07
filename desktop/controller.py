@@ -1,5 +1,6 @@
 """Qt process supervisor and bounded in-memory live request feed."""
 from collections import OrderedDict
+from copy import deepcopy
 import json
 from pathlib import Path
 import socket
@@ -7,7 +8,7 @@ import sys
 import time
 import uuid
 
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QRunnable, QThreadPool, QTimer, QUrl, Signal, Slot
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkRequest
 
 from desktop.store import HistoryStore, milliseconds
@@ -24,11 +25,31 @@ def public_history(result):
     return {**result, 'records': [{**item, 'snapshot': public_record(item['snapshot'])} for item in result['records']]}
 
 
+class _HistoryJobSignals(QObject):
+    finished = Signal(object, object)
+
+
+class _HistoryJob(QRunnable):
+    def __init__(self, action):
+        super().__init__()
+        self.action = action
+        self.signals = _HistoryJobSignals()
+
+    def run(self):
+        try:
+            result = self.action()
+        except Exception as exc:
+            self.signals.finished.emit(None, exc)
+        else:
+            self.signals.finished.emit(result, None)
+
+
 class ServiceController(QObject):
     event = Signal(str)
     command_result = Signal(str, str, str)
     stopped = Signal()
     service_changed = Signal(dict)
+    history_idle = Signal()
 
     def __init__(self, data_dir, host=None, port=None, service_data_dir=None):
         super().__init__()
@@ -53,6 +74,8 @@ class ServiceController(QObject):
         self.logs = []
         self.tracked = {}
         self.saved_at = {}
+        self.history_clear = None
+        self.history_job = None
         self.history_enabled = self.store.load(summary=True)['config']['enabled']
         self.service = 'stopped'
         self.error = ''
@@ -227,9 +250,13 @@ class ServiceController(QObject):
             self.tracked[request_id] = milliseconds()
         if request_id in self.tracked and (new or record['status'] != 'running' or time.monotonic() - self.saved_at.get(request_id, 0) >= .5):
             try:
-                self.store.capture(record, captured_at=self.tracked[request_id])
+                if self.history_clear is not None:
+                    # Coalesce stream ticks while the background delete holds SQLite's write lock.
+                    self.history_clear['pending'][request_id] = (deepcopy(record), self.tracked[request_id])
+                else:
+                    self.store.capture(record, captured_at=self.tracked[request_id])
                 self.saved_at[request_id] = time.monotonic()
-                if record['status'] != 'running':
+                if record['status'] != 'running' and self.history_clear is None:
                     self.send_event('history-changed', None)
             except Exception as exc:
                 self.log('ERROR', f'保存历史请求失败：{exc}')
@@ -325,6 +352,8 @@ class ServiceController(QObject):
         reply.finished.connect(completed)
 
     def expire_history(self):
+        if self.history_clear is not None:
+            return
         try:
             self.store.load(summary=True)
             self.send_event('history-changed', None)
@@ -348,13 +377,65 @@ class ServiceController(QObject):
         self.send_event('history-changed', None)
         return {**public_history(self.store.load(summary=True)), 'deletedCount': deleted}
 
-    def clear_history(self):
-        deleted = self.store.clear()
-        # Keep live requests running without recreating their cleared history.
-        self.tracked.clear()
-        self.saved_at.clear()
+    def clear_history(self, command_id):
+        if self.history_clear is not None:
+            raise ValueError('历史记录正在清空，请勿重复操作。')
+        self.history_clear = {'command': command_id, 'old': set(self.tracked), 'pending': {},
+                              'phase': 'clear', 'result': None, 'error': None}
+        store = self.store
+
+        def clear():
+            with store.connect() as db:
+                config = store.config(db)
+            deleted = store.clear()
+            return {'config': config, 'records': [], 'deletedCount': deleted}
+
+        self.start_history_job(clear)
+
+    def start_history_job(self, action):
+        self.history_job = _HistoryJob(action)
+        self.history_job.signals.finished.connect(self.history_job_finished)
+        QThreadPool.globalInstance().start(self.history_job)
+
+    @Slot(object, object)
+    def history_job_finished(self, result, error):
+        state = self.history_clear
+        if state['phase'] == 'clear':
+            state['result'], state['error'] = result, error
+            if error is None:
+                # Requests that existed at submission must never recreate cleared history.
+                # New requests received during deletion keep their tracking and are saved below.
+                for request_id in state['old']:
+                    self.tracked.pop(request_id, None)
+                    self.saved_at.pop(request_id, None)
+                    state['pending'].pop(request_id, None)
+            state['phase'] = 'capture'
+        else:
+            for message in result or []:
+                self.log('ERROR', f'保存历史请求失败：{message}')
+            if error is not None:
+                self.log('ERROR', f'保存历史请求失败：{error}')
+        if state['pending']:
+            pending, state['pending'] = state['pending'], {}
+            store = self.store
+
+            def capture():
+                errors = []
+                for record, captured_at in pending.values():
+                    try:
+                        store.capture(record, captured_at=captured_at)
+                    except Exception as exc:
+                        errors.append(str(exc))
+                return errors
+
+            self.start_history_job(capture)
+            return
+        self.history_clear = None
+        self.history_job = None
+        self.command_result.emit(state['command'], json.dumps(state['result'], ensure_ascii=False),
+                                 str(state['error']) if state['error'] is not None else '')
         self.send_event('history-changed', None)
-        return {**public_history(self.store.load(summary=True)), 'deletedCount': deleted}
+        self.history_idle.emit()
 
     def replay(self, command_id, payload):
         if self.service != 'running':
