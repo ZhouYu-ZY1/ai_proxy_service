@@ -2,14 +2,12 @@ import asyncio
 import json
 import logging
 import time
-from typing import TYPE_CHECKING
 from urllib.parse import urljoin
 
+import anyio
 import httpx
 from fastapi import Request
-
-if TYPE_CHECKING:
-    from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse
 
 from core.config import (
     MAX_CONCURRENT_IMAGE_REQUESTS,
@@ -35,6 +33,42 @@ RETRY_ATTEMPTS = 3
 
 class StreamIdleTimeout(Exception):
     """No upstream stream data arrived before the idle deadline."""
+
+
+async def _wait_stream_cleanup(task: asyncio.Task) -> None:
+    """Finish owned cleanup despite cancellation, then propagate cancellation."""
+    cancelled = None
+    with anyio.CancelScope(shield=True):
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if task.cancelled():
+                    raise
+                cancelled = exc
+        task.result()
+    if cancelled is not None:
+        raise cancelled
+
+
+class _UpstreamStreamingResponse(StreamingResponse):
+    def __init__(self, content, *, close_upstream, **kwargs):
+        super().__init__(content, **kwargs)
+        self.close_upstream = close_upstream
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            async def close_response():
+                try:
+                    # Sending can fail while the generator is suspended at yield.
+                    await self.body_iterator.aclose()
+                finally:
+                    # Also close if sending headers failed before iteration started.
+                    await self.close_upstream()
+
+            await _wait_stream_cleanup(asyncio.create_task(close_response()))
 
 
 http_client: httpx.AsyncClient
@@ -549,11 +583,17 @@ def stream_generator(
     api_type: str = "openai",
     input_tokens: int = 0,
     idle_timeout: float | None = None,
-) -> "StreamingResponse":
+) -> StreamingResponse:
     """Create a StreamingResponse that proxies SSE chunks and records usage."""
-    from fastapi.responses import StreamingResponse
-
     idle_seconds = _stream_idle_seconds(idle_timeout)
+    close_task = None
+
+    async def close_upstream():
+        nonlocal close_task
+        # The iterator and ASGI response share a single upstream close operation.
+        if close_task is None:
+            close_task = asyncio.create_task(upstream_cm.__aexit__(None, None, None))
+        await _wait_stream_cleanup(close_task)
 
     async def _generate():
         chunk_count = 0
@@ -634,10 +674,11 @@ def stream_generator(
             logger.exception("流式传输转发失败，已完成%d个分片：%s", chunk_count, exc)
             raise
         finally:
-            await upstream_cm.__aexit__(None, None, None)
+            await close_upstream()
 
-    return StreamingResponse(
+    return _UpstreamStreamingResponse(
         _generate(),
+        close_upstream=close_upstream,
         status_code=upstream_status,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},

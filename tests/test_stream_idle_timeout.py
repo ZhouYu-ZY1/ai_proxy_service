@@ -1,8 +1,12 @@
 import asyncio
+import gc
 import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+import httpx
+from starlette.requests import ClientDisconnect
 
 from core.forward.http_client import (
     AnthropicToolUseStreamDeduplicator,
@@ -38,6 +42,196 @@ class FakeResponse:
                 yield value
             else:
                 yield chunk
+
+
+class CleanupProbeStream(httpx.AsyncByteStream):
+    def __init__(self, *, release_close=None):
+        self.closing = asyncio.Event()
+        self.closed = asyncio.Event()
+        self.reading = asyncio.Event()
+        self.release_close = release_close
+        self.close_calls = 0
+
+    async def __aiter__(self):
+        yield b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+        self.reading.set()
+        await asyncio.Future()
+
+    async def aclose(self):
+        self.close_calls += 1
+        self.closing.set()
+        if self.release_close is not None:
+            await self.release_close.wait()
+        self.closed.set()
+
+
+class StreamResponseCleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def open_response(self, client):
+        request = SimpleNamespace(state=SimpleNamespace(audit_started_at=0))
+        context = client.stream('POST', 'https://upstream.test')
+        upstream = await context.__aenter__()
+        chunks, iterator, _ = await _prefetch_stream_until_output(upstream, request, 'openai')
+        upstream._prefetched_chunks, upstream._stream_iter = chunks, iterator
+        response = stream_generator(context, upstream, 200, request=request)
+        return request, context, upstream, response
+
+    @staticmethod
+    async def receive_forever():
+        await asyncio.Future()
+
+    async def test_send_disconnect_closes_upstream_before_response_returns(self):
+        for failed_message in ('http.response.start', 'http.response.body'):
+            with self.subTest(failed_message=failed_message):
+                stream = CleanupProbeStream()
+                async with httpx.AsyncClient(transport=httpx.MockTransport(
+                    lambda request: httpx.Response(200, stream=stream),
+                )) as client:
+                    _, context, upstream, response = await self.open_response(client)
+
+                    async def send(message):
+                        if message['type'] == failed_message:
+                            raise OSError('client disconnected')
+
+                    try:
+                        with self.assertRaises(ClientDisconnect):
+                            await response({'type': 'http', 'asgi': {'spec_version': '2.4'}}, self.receive_forever, send)
+                        self.assertTrue(stream.closed.is_set(), 'The request must release its upstream before returning')
+                        self.assertEqual(stream.close_calls, 1)
+                    finally:
+                        await response.body_iterator.aclose()
+                        if not upstream.is_closed:
+                            await context.__aexit__(None, None, None)
+
+    async def test_asgi_disconnect_while_sending_closes_upstream_without_garbage_collection(self):
+        stream, sending = CleanupProbeStream(), asyncio.Event()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=stream),
+        )) as client:
+            _, context, upstream, response = await self.open_response(client)
+
+            async def send(message):
+                if message['type'] == 'http.response.body':
+                    sending.set()
+                    await asyncio.Future()
+
+            async def receive():
+                await sending.wait()
+                return {'type': 'http.disconnect'}
+
+            try:
+                await response({'type': 'http', 'asgi': {'spec_version': '2.0'}}, receive, send)
+                self.assertTrue(stream.closed.is_set(), 'Disconnect cancellation must close a generator suspended at yield')
+                self.assertEqual(stream.close_calls, 1)
+            finally:
+                await response.body_iterator.aclose()
+                if not upstream.is_closed:
+                    await context.__aexit__(None, None, None)
+
+    async def test_disconnected_response_cycles_do_not_cause_concurrent_generator_finalizers(self):
+        release_close = asyncio.Event()
+        stream = CleanupProbeStream(release_close=release_close)
+        loop, errors = asyncio.get_running_loop(), []
+        old_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda loop, context: errors.append(context))
+        async def finish_close():
+            await stream.closing.wait()
+            # Let both GC finalizers run before releasing a slow upstream close.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            release_close.set()
+        closer = asyncio.create_task(finish_close())
+        try:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, stream=stream),
+            )) as client:
+                async def disconnected_request():
+                    request, _, _, response = await self.open_response(client)
+                    # Request/control references can retain a response until cyclic GC runs.
+                    request.state.response_owner = response
+
+                    async def send(message):
+                        if message['type'] == 'http.response.body':
+                            raise OSError('client disconnected')
+
+                    with self.assertRaises(ClientDisconnect):
+                        await response({'type': 'http', 'asgi': {'spec_version': '2.4'}}, self.receive_forever, send)
+
+                try:
+                    await disconnected_request()
+                    gc.collect()
+                    await asyncio.wait_for(stream.closed.wait(), 2)
+                    await closer
+                    for _ in range(5):
+                        await asyncio.sleep(0)
+                    self.assertFalse(errors, [str(item.get('exception', item.get('message'))) for item in errors])
+                    self.assertEqual(stream.close_calls, 1)
+                finally:
+                    release_close.set()
+        finally:
+            release_close.set()
+            closer.cancel()
+            await asyncio.gather(closer, return_exceptions=True)
+            loop.set_exception_handler(old_handler)
+
+    async def test_cancellation_during_read_cannot_interrupt_inflight_upstream_close(self):
+        release_close = asyncio.Event()
+        stream = CleanupProbeStream(release_close=release_close)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=stream),
+        )) as client:
+            _, _, _, response = await self.open_response(client)
+            await anext(response.body_iterator)
+            task = asyncio.create_task(anext(response.body_iterator))
+            try:
+                await asyncio.wait_for(stream.reading.wait(), 2)
+                task.cancel()
+                await asyncio.wait_for(stream.closing.wait(), 2)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done(), 'A second cancellation must not abandon upstream cleanup')
+                release_close.set()
+                result = (await asyncio.gather(task, return_exceptions=True))[0]
+                self.assertIsInstance(result, asyncio.CancelledError)
+                self.assertTrue(stream.closed.is_set())
+                self.assertEqual(stream.close_calls, 1)
+            finally:
+                release_close.set()
+                await asyncio.gather(task, return_exceptions=True)
+                await response.body_iterator.aclose()
+
+    async def test_repeated_cancellation_waits_for_upstream_cleanup_and_preserves_cancellation(self):
+        release_close = asyncio.Event()
+        stream = CleanupProbeStream(release_close=release_close)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=stream),
+        )) as client:
+            _, context, upstream, response = await self.open_response(client)
+
+            async def send(message):
+                if message['type'] == 'http.response.body':
+                    raise asyncio.CancelledError()
+
+            task = asyncio.create_task(response(
+                {'type': 'http', 'asgi': {'spec_version': '2.4'}}, self.receive_forever, send,
+            ))
+            try:
+                await asyncio.wait_for(stream.closing.wait(), .5)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done(), 'Cancellation must wait until the in-flight close finishes')
+                release_close.set()
+                result = (await asyncio.gather(task, return_exceptions=True))[0]
+                self.assertIsInstance(result, asyncio.CancelledError)
+                self.assertTrue(stream.closed.is_set())
+                self.assertEqual(stream.close_calls, 1)
+            finally:
+                release_close.set()
+                await asyncio.gather(task, return_exceptions=True)
+                await response.body_iterator.aclose()
+                if not upstream.is_closed:
+                    await context.__aexit__(None, None, None)
 
 
 class StreamTimeoutHelpersTests(unittest.IsolatedAsyncioTestCase):

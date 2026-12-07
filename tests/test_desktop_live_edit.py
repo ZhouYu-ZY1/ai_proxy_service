@@ -2,7 +2,7 @@
 import asyncio
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 
 import httpx
@@ -252,6 +252,59 @@ class LiveEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('partial', response.text)
         self.assertIn('request_interrupted', response.text)
         self.assertNotIn('[DONE]', response.text)
+
+    async def test_interrupt_through_middleware_closes_real_upstream_and_preserves_other_stream(self):
+        from core.forward import message
+
+        active = {name: asyncio.Event() for name in ('one', 'two')}
+        closed = {name: asyncio.Event() for name in ('one', 'two')}
+
+        class UpstreamStream(httpx.AsyncByteStream):
+            def __init__(stream, name):
+                stream.name = name
+
+            async def __aiter__(stream):
+                yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+                active[stream.name].set()
+                await self.release.wait()
+                yield b'data: [DONE]\n\n'
+
+            async def aclose(stream):
+                await asyncio.sleep(0)
+                closed[stream.name].set()
+
+        def upstream(request):
+            name = json.loads(request.content)['messages'][-1]['content']
+            return httpx.Response(200, stream=UpstreamStream(name))
+
+        @self.app.middleware('http')
+        async def middleware(request, call_next):
+            return await call_next(request)
+
+        async def operation(request):
+            payload = await request.json()
+            request.state.audit_started_at = asyncio.get_running_loop().time()
+            return await message.forward_message_stream(request, [payload], '/v1/chat/completions', [{
+                'slot': 1, 'base_url': 'https://upstream.test', 'api_key': 'test', 'retry_attempts': 1,
+            }])
+
+        self.route(operation)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            with patch.object(message, 'get_http_client', return_value=client), \
+                 patch('core.forward.http_client.record_usage', new_callable=AsyncMock):
+                one = self.start_request('one')
+                await asyncio.wait_for(active['one'].wait(), 2)
+                one_id = self.source_id()
+                two = self.start_request('two')
+                await asyncio.wait_for(active['two'].wait(), 2)
+                await asyncio.wait_for(self.monitor.interrupt(one_id), 2)
+                self.assertTrue(closed['one'].is_set(), 'Manual interruption must await actual HTTP stream closure')
+                self.assertFalse(closed['two'].is_set())
+                self.assertFalse(two.done())
+                self.assertIn('request_interrupted', (await one).text)
+                self.release.set()
+                self.assertIn('[DONE]', (await asyncio.wait_for(two, 2)).text)
+                self.assertTrue(closed['two'].is_set())
 
     async def test_disconnect_after_complete_content_length_is_not_an_interruption(self):
         async def application(scope, receive, send):
