@@ -77,6 +77,8 @@ class Bridge(QObject):
                 result = controller.configure_history(payload)
             elif method == 'history.delete':
                 result = controller.delete_history(payload)
+            elif method == 'history.clear':
+                result = controller.clear_history()
             elif method == 'replay':
                 controller.replay(request_id, payload)
                 return

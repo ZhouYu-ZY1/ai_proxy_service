@@ -8,6 +8,7 @@ from core.forward.http_client import (
     AnthropicToolUseStreamDeduplicator,
     STREAM_IDLE_TIMEOUT_SECONDS,
     StreamIdleTimeout,
+    StreamAuditTracker,
     _extract_sse_text,
     _next_stream_chunk,
     _prefetch_stream_until_output,
@@ -116,6 +117,48 @@ class StreamTimeoutHelpersTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(has_output)
         self.assertEqual(len(chunks), 2)
         self.assertEqual(request.state.audit_output_tokens, 0)
+
+    def test_metadata_usage_without_model_output_never_counts_as_generated_tokens(self):
+        events = [
+            {'type': 'message_start', 'message': {'usage': {'input_tokens': 10, 'output_tokens': 731}}},
+            {'choices': [{'delta': {'role': 'assistant'}}], 'usage': {'completion_tokens': 421}},
+            {'type': 'response.created', 'response': {'usage': {'output_tokens': 819}}},
+        ]
+        for event in events:
+            with self.subTest(event=event):
+                request = SimpleNamespace(state=SimpleNamespace(audit_started_at=0))
+                tracker = StreamAuditTracker(request, 'anthropic', 10)
+                chunk = ('data: ' + json.dumps(event) + '\n\n').encode()
+                self.assertEqual(tracker.consume(chunk), 0)
+                self.assertFalse(tracker.has_output)
+                self.assertEqual(tracker.finish(), 0)
+                self.assertEqual(request.state.audit_output_tokens, 0)
+
+    def test_start_metadata_usage_cannot_override_local_generation_count(self):
+        from core.token_counter import count_output_tokens
+
+        cases = [
+            ('anthropic',
+             {'type': 'message_start', 'message': {'usage': {'output_tokens': 731}}},
+             {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'hello'}},
+             {'type': 'message_delta', 'usage': {'output_tokens': 47}}),
+            ('openai',
+             {'choices': [{'delta': {'role': 'assistant'}}], 'usage': {'completion_tokens': 421}},
+             {'choices': [{'delta': {'content': 'hello'}}]},
+             {'choices': [], 'usage': {'completion_tokens': 47}}),
+            ('openai',
+             {'type': 'response.created', 'response': {'usage': {'output_tokens': 819}}},
+             {'type': 'response.output_text.delta', 'delta': 'hello'},
+             {'type': 'response.completed', 'response': {'usage': {'output_tokens': 47}}}),
+        ]
+        for api_type, start, output, completed in cases:
+            with self.subTest(start=start):
+                request = SimpleNamespace(state=SimpleNamespace(audit_started_at=0))
+                tracker = StreamAuditTracker(request, api_type)
+                tracker.consume(('data: ' + json.dumps(start) + '\n\n').encode())
+                count = tracker.consume(('data: ' + json.dumps(output) + '\n\n').encode())
+                self.assertEqual(count, count_output_tokens('hello', api_type))
+                self.assertEqual(tracker.consume(('data: ' + json.dumps(completed) + '\n\n').encode()), 47)
 
     async def test_next_stream_chunk_returns_none_after_stream_completion(self):
         async def chunks():

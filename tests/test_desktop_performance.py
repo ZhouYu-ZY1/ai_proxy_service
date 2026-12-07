@@ -70,7 +70,7 @@ class StreamTrafficTests(unittest.IsolatedAsyncioTestCase):
 try:
     os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
     os.environ.setdefault('QTWEBENGINE_CHROMIUM_FLAGS', '--disable-gpu')
-    from PySide6.QtCore import QEventLoop, QTimer, QUrl
+    from PySide6.QtCore import QEventLoop, QObject, QTimer, QUrl
     from PySide6.QtWidgets import QApplication
     from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
     from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -83,6 +83,56 @@ class ControllerFeedTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_clear_all_history_keeps_live_requests_without_saving_them_again(self):
+        from desktop.controller import ServiceController
+        from desktop.window import Bridge
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ServiceController(directory, host='127.0.0.1', port=1)
+            config = {'enabled': True, 'value': 1, 'unit': 'days'}
+            controller.configure_history(config)
+            records = {key: {'id': key, 'status': 'running', 'response': '', 'messages': []}
+                       for key in ['one', 'two']}
+            for record in records.values():
+                controller.receive_record(record)
+            controller.store.capture({'id': 'archive-only', 'status': 'completed'})
+            window = QObject()
+            window.controller = controller
+            bridge = Bridge(window)
+            replies = []
+            bridge.reply.connect(lambda value: replies.append(json.loads(value)))
+            bridge.invoke(json.dumps({'id': 'clear-command', 'method': 'history.clear'}))
+            self.assertEqual(replies[0]['id'], 'clear-command')
+            self.assertEqual(replies[0]['error'], '')
+            result = replies[0]['data']
+            self.assertEqual(result, {'config': config, 'records': [], 'deletedCount': 3})
+            self.assertEqual(set(controller.records), {'one', 'two'})
+            self.assertEqual(controller.tracked, {})
+            self.assertEqual(controller.saved_at, {})
+            for record in records.values():
+                controller.receive_record({**record, 'status': 'completed', 'response': 'done'})
+            self.assertEqual(controller.store.load()['records'], [])
+            controller.receive_record({**records['one'], 'id': 'new-request'})
+            self.assertEqual([record['id'] for record in controller.store.load()['records']], ['new-request'])
+            controller.deleteLater()
+            self.app.processEvents()
+
+    def test_failed_history_clear_preserves_tracking_and_can_be_retried(self):
+        from desktop.controller import ServiceController
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ServiceController(directory, host='127.0.0.1', port=1)
+            controller.configure_history({'enabled': True, 'value': 1, 'unit': 'days'})
+            controller.receive_record({'id': 'one', 'status': 'running', 'response': '', 'messages': []})
+            saved_at = dict(controller.saved_at)
+            with patch.object(controller.store, 'clear', side_effect=OSError('database unavailable'), create=True):
+                with self.assertRaises(OSError):
+                    controller.clear_history()
+            self.assertIn('one', controller.tracked)
+            self.assertEqual(controller.saved_at, saved_at)
+            self.assertEqual(len(controller.store.load()['records']), 1)
+            self.assertEqual(controller.clear_history()['deletedCount'], 1)
+            controller.deleteLater()
+            self.app.processEvents()
 
     def test_deleted_active_history_is_not_saved_again_by_stream_updates(self):
         from desktop.controller import ServiceController
@@ -199,6 +249,7 @@ class DesktopRenderingTests(unittest.TestCase):
         html = (root / 'index.html').read_text(encoding='utf-8')
         fixture = '''<script>
         window.testCopies=[];window.testCommands=[];window.testInterrupts=[];window.testHistory=[];window.testDeletes=[];window.testDeleteFailure=false;window.testHistoryDetailCalls=[];
+        window.testClears=0;window.testHoldClear=false;
         window.testClockOffset=0;
         const realNow=performance.now.bind(performance);performance.now=()=>realNow()+testClockOffset;
         const realInterval=window.setInterval;window.setInterval=(fn,ms)=>{if(ms===1000){window.testTick=fn;window.testClockPeriod=ms;return 0;}return realInterval(fn,ms);};
@@ -215,6 +266,13 @@ class DesktopRenderingTests(unittest.TestCase):
             if(testDeleteFailure)throw new Error('test delete failed');
             const before=testHistory.length;testHistory=testHistory.filter(record=>!payload.ids.includes(record.id));
             return {config:{enabled:false,value:7,unit:'days'},records:structuredClone(testHistory),deletedCount:before-testHistory.length};
+          }
+          if(method==='history.clear'){
+            testClears++;
+            if(testDeleteFailure)throw new Error('test clear failed');
+            if(testHoldClear)await new Promise(resolve=>{window.testReleaseClear=resolve;});
+            const deletedCount=testHistory.length;testHistory=[];
+            return {config:{enabled:false,value:7,unit:'days'},records:[],deletedCount};
           }
           if(method==='copy')testCopies.push(payload.text);
           if(method==='replay'){testCommands.push(payload);return {id:payload.sourceId};}
@@ -312,6 +370,60 @@ class DesktopRenderingTests(unittest.TestCase):
         self.until('!document.getElementById("historyDeleteDialog").open')
         self.assertEqual(self.js('document.querySelectorAll("#historyRows .history-item").length'), 0)
         self.until('document.activeElement.id === "historySearch"')
+
+    def test_clear_all_history_confirms_then_clears_search_hidden_records_and_keeps_monitor(self):
+        self.assertTrue(self.js('Boolean(document.getElementById("clearHistory"))'))
+        self.assertTrue(self.js('document.getElementById("clearHistory").disabled'))
+        self.js('''const now=Date.now();for(const [id,status,title] of [
+          ['one','running','match running'],['two','completed','match complete'],['other','failed','different']]){
+          const record={...makeRecord(id),status,messages:[{role:'user',content:title}]};
+          testEmit({type:'request',data:record});testHistory.push({id,capturedAt:now,savedAt:now,expiresAt:now+60000,snapshot:record});
+          }document.querySelector('[data-nav="historyPage"]').click();''')
+        self.until('!document.getElementById("clearHistory").disabled')
+        self.js('''const search=document.getElementById('historySearch');search.value='match';search.dispatchEvent(new Event('input'));
+          document.getElementById('clearHistory').click();''')
+        self.assertEqual(self.js('document.getElementById("historyDeleteTitle").textContent'), '清空全部历史请求？')
+        self.assertTrue(self.js('document.getElementById("historyDeleteDescription").textContent.includes("3")'))
+        self.assertEqual(self.js('testClears'), 0)
+        self.js('''window.testClearCanceled=false;document.getElementById('historyDeleteDialog').addEventListener('close',()=>{testClearCanceled=true;},{once:true});
+          document.getElementById('cancelHistoryDelete').click();''')
+        self.until('testClearCanceled')
+        self.assertEqual(self.js('testHistory.length'), 3)
+        self.js('''const unmatchedSearch=document.getElementById('historySearch');unmatchedSearch.value='no matches';unmatchedSearch.dispatchEvent(new Event('input'));
+          document.getElementById('clearHistory').click();
+          testHistory.push({id:'arrived-later',capturedAt:now,savedAt:now,expiresAt:now+60000,snapshot:makeRecord('arrived-later')});
+          document.getElementById('acceptHistoryDelete').click();''')
+        self.until('!document.getElementById("historyDeleteDialog").open')
+        self.assertEqual(self.js('testClears'), 1)
+        self.assertEqual(self.js('testHistory.length'), 0)
+        self.assertEqual(self.js('testDeletes.length'), 0)
+        self.assertEqual(self.js('document.querySelectorAll("#historyRows .history-item").length'), 0)
+        self.assertTrue(self.js('document.getElementById("clearHistory").disabled'))
+        self.assertIn('4', self.js('document.getElementById("toastText").textContent'))
+        self.js('document.querySelector("[data-nav=requests]").click()')
+        self.until('document.querySelectorAll("#requestRows .request-item,#finishedRequestRows .request-item").length === 3')
+        self.assertEqual(self.js('testInterrupts.length'), 0)
+
+    def test_clear_all_history_failure_supports_retry_and_blocks_duplicate_submissions(self):
+        self.assertTrue(self.js('Boolean(document.getElementById("clearHistory"))'))
+        self.js('''const now=Date.now();testHistory.push({id:'one',capturedAt:now,savedAt:now,expiresAt:now+60000,
+          snapshot:{...makeRecord('one'),status:'completed'}});testDeleteFailure=true;
+          document.querySelector('[data-nav="historyPage"]').click();''')
+        self.until('!document.getElementById("clearHistory").disabled')
+        self.js('document.getElementById("clearHistory").click();document.getElementById("acceptHistoryDelete").click()')
+        self.until('!document.getElementById("historyDeleteError").hidden')
+        self.assertEqual(self.js('testHistory.length'), 1)
+        self.assertTrue(self.js('document.getElementById("historyDeleteDialog").open'))
+        self.js('''testDeleteFailure=false;testHoldClear=true;document.getElementById('acceptHistoryDelete').click();
+          document.getElementById('acceptHistoryDelete').click();''')
+        self.until('Boolean(window.testReleaseClear)')
+        self.assertEqual(self.js('testClears'), 2)
+        self.assertTrue(self.js('document.getElementById("acceptHistoryDelete").disabled'))
+        self.assertTrue(self.js('document.getElementById("cancelHistoryDelete").disabled'))
+        self.assertTrue(self.js('document.getElementById("clearHistory").disabled'))
+        self.js('testReleaseClear()')
+        self.until('!document.getElementById("historyDeleteDialog").open')
+        self.assertEqual(self.js('testHistory.length'), 0)
 
     def test_collapsed_context_and_editors_load_text_only_when_expanded(self):
         self.js('''window.large=makeRecord();large.messages=Array.from({length:600},(_,i)=>({role:i%2?'user':'assistant',content:'message-'+i+' '+ '上下文内容'.repeat(800)}));

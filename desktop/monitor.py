@@ -149,7 +149,11 @@ class RequestMonitor:
             now = time.perf_counter()
             record['elapsed'] = round(now - started, 3)
             audit = scope['state']
-            record['tokens'] = int(audit.get('audit_output_tokens') or audit.get('audit_token_count') or record['tokens'])
+            output_tokens = audit.get('audit_output_tokens')
+            if output_tokens is None:
+                output_tokens = audit.get('audit_token_count')
+            if output_tokens is not None:
+                record['tokens'] = int(output_tokens)
             record['accessKeyId'] = audit.get('audit_access_key_id', 'unauthenticated')
             record['replayReason'] = control.unavailable_reason() if control else '此协议不支持编辑重发。'
             record['replayable'] = not record['replayReason']

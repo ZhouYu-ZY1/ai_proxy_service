@@ -483,7 +483,6 @@ class StreamAuditTracker:
         self.text_buffer = ""
         self.usage_input_tokens = None
         self.usage_output_tokens = None
-        self.preliminary_output_tokens = None
         self.has_output = False
         request.state.audit_upstream_stream = True
         _set_audit_token_counts(request, input_tokens, 0)
@@ -507,13 +506,9 @@ class StreamAuditTracker:
             # Anthropic 在 message_start 给出完整入参（含缓存命中），message_delta 可能只回传
             # 未命中缓存的 input_tokens，直接覆盖会把入参统计打回个位数，故取最大值。
             self.usage_input_tokens = max(usage_input, self.usage_input_tokens or 0)
-        if usage_output is not None:
-            # message_start 的 output_tokens 是占位值（通常为 1），不是当前产出量。
-            # 若当成终态用量，本地估算会被永久压制，流式进度日志也就没了增长。
-            if data.get("type") == "message_start":
-                self.preliminary_output_tokens = usage_output
-            else:
-                self.usage_output_tokens = usage_output
+        # 开始事件可能携带非零占位用量；实际产出前不采纳，避免空输出重试显示虚假计数。
+        if usage_output is not None and self.has_output and data.get("type") != "message_start":
+            self.usage_output_tokens = usage_output
 
     def consume(self, chunk: bytes) -> int:
         self.text_buffer += chunk.decode("utf-8", errors="ignore")
@@ -533,14 +528,14 @@ class StreamAuditTracker:
         return self._update_counts()
 
     def _update_counts(self) -> int:
-        local_output_tokens = count_output_tokens(self.output_text, self.api_type)
         input_tokens = self.usage_input_tokens if self.usage_input_tokens is not None else self.input_tokens
-        if self.usage_output_tokens is not None and self.usage_output_tokens > 0:
+        if not self.has_output:
+            output_tokens = 0
+        elif self.usage_output_tokens is not None and self.usage_output_tokens > 0:
             output_tokens = self.usage_output_tokens
         else:
-            # 流式进行中用本地估算，让进度日志能实时增长；
-            # 上游的零值和 message_start 占位值只在本地还没统计到任何产出时兜底。
-            output_tokens = max(local_output_tokens, self.preliminary_output_tokens or 0)
+            # 实际产出后用本地估算更新进度，直到上游返回有效用量。
+            output_tokens = count_output_tokens(self.output_text, self.api_type)
         _set_audit_token_counts(self.request, input_tokens, output_tokens)
         return output_tokens
 

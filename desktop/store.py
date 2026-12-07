@@ -119,3 +119,9 @@ class HistoryStore:
             deleted = db.total_changes
             db.executemany('DELETE FROM request_summaries WHERE id=?', ((value,) for value in dict.fromkeys(request_ids)))
             return deleted
+
+    def clear(self):
+        with self.connect() as db:
+            deleted = db.execute('DELETE FROM requests').rowcount
+            db.execute('DELETE FROM request_summaries')
+            return deleted

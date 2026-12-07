@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -134,6 +134,24 @@ def seed_service_data(directory, port, retry_attempts=2):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_clear_all_history_removes_snapshots_and_summaries_and_keeps_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'history.db'
+            store = HistoryStore(path)
+            config = {'enabled': True, 'value': 7, 'unit': 'days'}
+            store.configure(config, now=1000)
+            for status in ['running', 'completed', 'failed', 'interrupted']:
+                store.capture({'id': status, 'status': status, 'response': 'saved reply'}, now=1000)
+            self.assertEqual(store.clear(), 4)
+            result = HistoryStore(path).load(now=2000, summary=True)
+            self.assertEqual(result, {'config': config, 'records': []})
+            with store.connect() as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM requests').fetchone()[0], 0)
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM request_summaries').fetchone()[0], 0)
+            self.assertEqual(store.clear(), 0)
+            store.capture({'id': 'new-request', 'status': 'running'}, now=3000)
+            self.assertEqual([record['id'] for record in store.load(now=3000)['records']], ['new-request'])
+
     def test_summary_history_excludes_bulk_context_and_detail_loads_one_full_record(self):
         with tempfile.TemporaryDirectory() as directory:
             store = HistoryStore(Path(directory) / 'history.db')
@@ -347,6 +365,81 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[-1]['status'], 'completed')
         self.assertEqual(records[-1]['tokens'], 3)
         self.assertEqual(records[-1]['messages'][-1]['content'], 'title')
+
+    async def test_monitor_honors_zero_audit_output_instead_of_retaining_reader_or_legacy_tokens(self):
+        events, reset_counts = [], []
+
+        async def application(scope, receive, send):
+            await receive()
+            await send({'type': 'http.response.start', 'status': 200,
+                        'headers': [(b'content-type', b'text/event-stream')]})
+            await send({'type': 'http.response.body', 'body': b'data: {"usage":{"completion_tokens":81}}\n\n', 'more_body': True})
+            record = current_record.get()
+            for output, legacy in [(0, 19), (0, 0), (None, 0)]:
+                scope['state'].update(audit_output_tokens=output, audit_token_count=legacy)
+                record['_emit'](True)
+                reset_counts.append(events[-1]['data']['tokens'])
+            await send({'type': 'http.response.body', 'body': b'data: [DONE]\n\n'})
+
+        monitor = RequestMonitor(application, expand_events(events.append))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=monitor), base_url='http://local') as client:
+            await client.post('/v1/messages', json={'messages': [], 'stream': True})
+        self.assertEqual(reset_counts, [0, 0, 0])
+        self.assertEqual(events[-1]['data']['tokens'], 0)
+
+    async def test_zero_output_slot_retries_keep_all_published_tokens_zero_until_real_output(self):
+        from fastapi import Request
+        from core.forward.message import forward_message_stream
+
+        events, before_output, attempts = [], [], []
+        real_frames = [b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}\n\n',
+                       b'data: {"type":"message_delta","usage":{"output_tokens":7}}\n\n',
+                       b'data: {"type":"message_stop"}\n\n']
+
+        class UpstreamStream(httpx.AsyncByteStream):
+            def __init__(self, number):
+                self.number = number
+
+            async def __aiter__(self):
+                frames = [('data: ' + json.dumps({'type': 'message_start', 'message': {
+                    'usage': {'input_tokens': 10, 'output_tokens': self.number * 37}}}) + '\n\n').encode()]
+                if self.number < 12:
+                    frames += [b'data: {"type":"message_delta","usage":{"output_tokens":0}}\n\n',
+                               b'data: {"type":"message_stop"}\n\n']
+                else:
+                    frames += real_frames
+                for frame in frames:
+                    yield frame
+                    if frame not in real_frames:
+                        current_record.get()['_emit'](True)
+                        before_output.append(events[-1]['data']['tokens'])
+
+        def upstream(request):
+            attempts.append(request)
+            return httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=UpstreamStream(len(attempts)))
+
+        async def application(scope, receive, send):
+            request = Request(scope, receive)
+            payload = await request.json()
+            request.state.audit_started_at = time.perf_counter()
+            response = await forward_message_stream(request, [payload], '/v1/messages', [{
+                'slot': 1, 'base_url': 'https://upstream.test', 'api_key': 'test', 'retry_attempts': 50,
+            }], api_type='anthropic', input_tokens=10)
+            await response(scope, receive, send)
+
+        monitor = RequestMonitor(application, expand_events(events.append))
+        with patch('core.forward.message._retry_delay_seconds', return_value=0), \
+             patch('core.forward.http_client.record_usage', new_callable=AsyncMock):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as upstream_client:
+                with patch('core.forward.message.get_http_client', return_value=upstream_client):
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=monitor), base_url='http://local') as client:
+                        response = await client.post('/v1/messages', json={'messages': [], 'stream': True})
+        self.assertEqual(len(attempts), 12)
+        self.assertGreater(len(before_output), 11)
+        self.assertEqual(set(before_output), {0})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(events[-1]['data']['tokens'], 7)
+        self.assertEqual(events[-1]['data']['response'], 'hello')
 
     async def test_failed_auth_is_not_replayable_and_header_id_not_trusted(self):
         events = []

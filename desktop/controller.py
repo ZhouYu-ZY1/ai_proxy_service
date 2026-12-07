@@ -348,6 +348,14 @@ class ServiceController(QObject):
         self.send_event('history-changed', None)
         return {**public_history(self.store.load(summary=True)), 'deletedCount': deleted}
 
+    def clear_history(self):
+        deleted = self.store.clear()
+        # Keep live requests running without recreating their cleared history.
+        self.tracked.clear()
+        self.saved_at.clear()
+        self.send_event('history-changed', None)
+        return {**public_history(self.store.load(summary=True)), 'deletedCount': deleted}
+
     def replay(self, command_id, payload):
         if self.service != 'running':
             raise ValueError('请先启动服务。')
