@@ -1,14 +1,14 @@
 import asyncio
 import json
 import logging
-import time
 from dataclasses import dataclass
 
+import anyio
 import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
 
-from core.config import BLOCKED_KEYWORDS, REQUEST_TIMEOUT, STREAM_IDLE_TIMEOUT_SECONDS
+from core.config import BLOCKED_KEYWORDS, REQUEST_TIMEOUT
 from core.config_manager import is_message_auto_switch_enabled, is_message_concurrent_enabled
 from core.key_rotation import provider_key_rotation
 from core.forward.http_client import (
@@ -24,6 +24,7 @@ from core.forward.http_client import (
     _with_stream_usage,
     _wait_stream_cleanup,
     StreamIdleTimeout,
+    StreamOutputDeadline,
     get_http_client,
     stream_generator,
 )
@@ -156,7 +157,6 @@ async def _message_single_normal(
 
     last_response = None
     for attempt in range(1, retry_attempts + 1):
-        started_at = time.monotonic()
         try:
             response = await get_http_client(route).post(
                 target_url, content=_json_bytes(payload), headers=headers, timeout=timeout,
@@ -201,16 +201,6 @@ async def _message_single_normal(
             continue
 
         if response.status_code < 400:
-            elapsed = time.monotonic() - started_at
-            if elapsed > STREAM_IDLE_TIMEOUT_SECONDS and attempt < retry_attempts:
-                logger.warning(
-                    "消息 slot %s 非流式耗时 %.1fs 超过 %ds，重试 %d/%d",
-                    config.get("slot"), elapsed, STREAM_IDLE_TIMEOUT_SECONDS,
-                    attempt, retry_attempts,
-                )
-                await asyncio.sleep(_retry_delay_seconds(attempt))
-                continue
-
             invalid_reason = _invalid_body_reason(response)
             if not invalid_reason:
                 _, output_tokens, _ = resolve_response_token_counts(
@@ -284,6 +274,7 @@ async def _message_single_stream_open(
     headers = _build_forward_headers(request, api_key, is_stream=True, route=route, api_type=api_type)
     retry_attempts = config.get("retry_attempts", RETRY_ATTEMPTS)
     timeout = _slot_timeout(config)
+    idle_seconds = config.get("timeout_seconds", REQUEST_TIMEOUT)
     logger.info(
         "消息流式转发至 %s，密钥 %s slot=%s 重试=%d 超时=%ss",
         base_url, _mask_key(api_key), config.get("slot"), retry_attempts,
@@ -295,11 +286,19 @@ async def _message_single_stream_open(
 
     for attempt in range(1, retry_attempts + 1):
         upstream_cm = None
+        deadline = StreamOutputDeadline(idle_seconds)
         try:
             upstream_cm = get_http_client(route).stream(
                 "POST", target_url, content=_json_bytes(payload), headers=headers, timeout=timeout,
             )
-            response = await upstream_cm.__aenter__()
+            with anyio.fail_after(deadline.remaining()):
+                response = await upstream_cm.__aenter__()
+            if response.status_code >= 400:
+                try:
+                    with anyio.fail_after(deadline.remaining()):
+                        error_body = await response.aread()
+                finally:
+                    await upstream_cm.__aexit__(None, None, None)
         except httpx.PoolTimeout as exc:
             if attempt < retry_attempts:
                 logger.warning(
@@ -309,7 +308,7 @@ async def _message_single_stream_open(
                 await asyncio.sleep(_retry_delay_seconds(attempt))
                 continue
             raise HTTPException(status_code=503, detail="Upstream connection pool is busy") from exc
-        except httpx.TimeoutException as exc:
+        except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
             if attempt < retry_attempts:
                 logger.warning(
                     "消息流式 slot %s 超时，重试 %d/%d：%s",
@@ -330,10 +329,6 @@ async def _message_single_stream_open(
 
         upstream_status = response.status_code
         if upstream_status >= 400:
-            try:
-                error_body = await response.aread()
-            finally:
-                await upstream_cm.__aexit__(None, None, None)
             error_text = error_body.decode("utf-8", errors="replace")
             logger.warning(
                 "消息流式 slot %s 错误 %s 响应体=%s",
@@ -351,7 +346,7 @@ async def _message_single_stream_open(
 
         try:
             first_chunks, stream_iter, has_output = await _prefetch_stream_until_output(
-                response, request, api_type,
+                response, request, api_type, idle_timeout=idle_seconds, deadline=deadline,
             )
         except asyncio.CancelledError:
             await upstream_cm.__aexit__(None, None, None)
@@ -361,13 +356,13 @@ async def _message_single_stream_open(
             if attempt < retry_attempts:
                 logger.warning(
                     "消息流式 slot %s 在 %d 秒内未产生有效输出，重试 %d/%d",
-                    config.get("slot"), STREAM_IDLE_TIMEOUT_SECONDS, attempt, retry_attempts,
+                    config.get("slot"), idle_seconds, attempt, retry_attempts,
                 )
                 await asyncio.sleep(_retry_delay_seconds(attempt))
                 continue
             raise HTTPException(
                 status_code=504,
-                detail=f"Upstream stream produced no output within {STREAM_IDLE_TIMEOUT_SECONDS} seconds",
+                detail=f"Upstream stream produced no output within {idle_seconds} seconds",
             )
         except httpx.TimeoutException as exc:
             await upstream_cm.__aexit__(None, None, None)

@@ -155,8 +155,8 @@ async def audit_proxy_request(request, call_next):
             async for chunk in original_iterator:
                 yield chunk
         except Exception:
-            status_code = 502
-            error_summary = "Response stream interrupted"
+            status_code = getattr(request.state, "audit_stream_status", 502)
+            error_summary = getattr(request.state, "audit_stream_error", "Response stream interrupted")
             raise
         finally:
             await record_request_audit(

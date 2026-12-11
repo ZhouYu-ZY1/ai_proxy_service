@@ -2,6 +2,7 @@ import asyncio
 import codecs
 import json
 import logging
+import math
 import time
 from urllib.parse import urljoin
 
@@ -12,7 +13,7 @@ from fastapi.responses import StreamingResponse
 
 from core.config import (
     MAX_CONCURRENT_IMAGE_REQUESTS,
-    STREAM_IDLE_TIMEOUT_SECONDS,
+    REQUEST_TIMEOUT,
     UPSTREAM_CONNECT_TIMEOUT,
     UPSTREAM_MAX_CONNECTIONS,
     UPSTREAM_MAX_KEEPALIVE_CONNECTIONS,
@@ -34,7 +35,41 @@ RETRY_ATTEMPTS = 3
 
 
 class StreamIdleTimeout(Exception):
-    """No upstream stream data arrived before the idle deadline."""
+    """No effective model output arrived before the idle deadline."""
+
+
+class StreamOutputDeadline:
+    """Keep one output deadline across connection, prefetch, and stream consumption."""
+
+    def __init__(self, seconds: float | None = None):
+        self.seconds = _stream_idle_seconds(seconds)
+        self.expires_at = time.monotonic() + self.seconds
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.buffer = ""
+        self.data_lines = []
+        self.finished = False
+
+    def remaining(self) -> float:
+        return max(0.0, self.expires_at - time.monotonic())
+
+    def consume(self, chunk: bytes) -> None:
+        # Inspect raw SSE before tool deduplication can buffer generated arguments.
+        self.buffer += self.decoder.decode(chunk, final=False)
+        while "\n" in self.buffer:
+            line, self.buffer = self.buffer.split("\n", 1)
+            line = line.rstrip("\r")
+            if line.startswith("data:"):
+                self.data_lines.append(line[5:].lstrip(" "))
+            elif not line and self.data_lines:
+                payload = "\n".join(self.data_lines)
+                data = _decode_sse_data("data: " + payload)
+                self.data_lines.clear()
+                if payload.strip() == "[DONE]" or (data is not None and data.get("type") in {
+                    "message_stop", "response.completed",
+                }):
+                    self.finished = True
+                if data is not None and _has_sse_model_output(data):
+                    self.expires_at = time.monotonic() + self.seconds
 
 
 async def _wait_stream_cleanup(task: asyncio.Task) -> None:
@@ -329,15 +364,18 @@ async def _prefetch_stream_until_output(
     api_type: str,
     input_tokens: int = 0,
     idle_timeout: float | None = None,
+    deadline: StreamOutputDeadline | None = None,
 ):
     """暂存流式元数据，直到检测到首个有效模型输出。"""
     chunks = []
     tracker = StreamAuditTracker(request, api_type, input_tokens)
+    deadline = deadline or getattr(response, "_stream_deadline", None) or StreamOutputDeadline(idle_timeout)
+    response._stream_deadline = deadline
     stream_iter = getattr(response, "_stream_iter", None)
     if stream_iter is None:
         stream_iter = response.aiter_bytes()
     while True:
-        chunk = await _next_stream_chunk(stream_iter, idle_timeout)
+        chunk = await _next_stream_chunk(stream_iter, deadline=deadline)
         if chunk is None:
             tracker.finish()
             return chunks, stream_iter, tracker.has_output or tracker.has_terminal_response
@@ -349,22 +387,30 @@ async def _prefetch_stream_until_output(
             return chunks, stream_iter, True
 
 
-def _stream_idle_seconds(idle_timeout: float | None = None) -> int:
-    """空闲等待阈值：调用方未指定时退回全局默认值。"""
+def _stream_idle_seconds(idle_timeout: float | None = None) -> float:
+    """Use the slot timeout, falling back to the default message timeout."""
     try:
-        return max(1, int(idle_timeout or STREAM_IDLE_TIMEOUT_SECONDS))
+        seconds = float(REQUEST_TIMEOUT if idle_timeout is None else idle_timeout)
+        return seconds if math.isfinite(seconds) and seconds > 0 else REQUEST_TIMEOUT
     except (TypeError, ValueError):
-        return STREAM_IDLE_TIMEOUT_SECONDS
+        return REQUEST_TIMEOUT
 
 
-async def _next_stream_chunk(stream_iter, idle_timeout: float | None = None):
-    """Read one upstream chunk, failing when no upstream data arrives in time.
-
-    消息转发传入该 slot 在网页上配置的超时时间，避免用固定阈值提前掐断上游；
-    其余路径沿用全局空闲阈值。
-    """
+async def _next_stream_chunk(
+    stream_iter, idle_timeout: float | None = None, *, deadline: StreamOutputDeadline | None = None,
+):
+    """Read within the remaining output deadline without extending it for heartbeats."""
     try:
-        return await asyncio.wait_for(stream_iter.__anext__(), timeout=_stream_idle_seconds(idle_timeout))
+        if deadline is not None and deadline.finished:
+            return None
+        seconds = deadline.remaining() if deadline is not None else _stream_idle_seconds(idle_timeout)
+        if seconds <= 0:
+            raise StreamIdleTimeout
+        with anyio.fail_after(seconds):
+            chunk = await stream_iter.__anext__()
+        if deadline is not None and chunk:
+            deadline.consume(chunk)
+        return chunk
     except StopAsyncIteration:
         return None
     except asyncio.TimeoutError as exc:
@@ -436,6 +482,13 @@ def _extract_sse_data_text(data: dict) -> str:
                 for item in content
                 if isinstance(item, dict) and item.get("text")
             )
+        for key in ("reasoning_content", "reasoning", "refusal"):
+            value = delta.get(key)
+            if isinstance(value, str) and value:
+                parts.append(value)
+        function_call = delta.get("function_call")
+        if isinstance(function_call, dict):
+            parts.extend(str(function_call[key]) for key in ("name", "arguments") if function_call.get(key))
         tool_calls = delta.get("tool_calls") or []
         for tool_call in tool_calls:
             if not isinstance(tool_call, dict):
@@ -484,6 +537,11 @@ def _has_sse_model_output(data: dict) -> bool:
         return True
     for choice in data.get("choices") or []:
         delta = choice.get("delta") or {}
+        if any(isinstance(delta.get(key), str) and delta[key] for key in ("reasoning_content", "reasoning", "refusal")):
+            return True
+        function_call = delta.get("function_call")
+        if isinstance(function_call, dict) and (function_call.get("name") or function_call.get("arguments")):
+            return True
         content = delta.get("content")
         if isinstance(content, str) and content:
             return True
@@ -618,7 +676,13 @@ def stream_generator(
     idle_timeout: float | None = None,
 ) -> StreamingResponse:
     """Create a StreamingResponse that proxies SSE chunks and records usage."""
-    idle_seconds = _stream_idle_seconds(idle_timeout)
+    deadline = getattr(response, "_stream_deadline", None)
+    if deadline is None:
+        deadline = StreamOutputDeadline(idle_timeout)
+        response._stream_deadline = deadline
+        for chunk in getattr(response, "_prefetched_chunks", None) or []:
+            deadline.consume(chunk)
+    idle_seconds = deadline.seconds
     close_task = None
 
     async def close_upstream():
@@ -630,8 +694,6 @@ def stream_generator(
 
     async def _generate():
         chunk_count = 0
-        received_upstream_data = False
-        ended_by_idle_timeout = False
         last_logged_token_count = -1
         audit_tracker = StreamAuditTracker(request, api_type, input_tokens)
         anthropic_deduplicator = AnthropicToolUseStreamDeduplicator() if api_type == "anthropic" else None
@@ -644,12 +706,11 @@ def stream_generator(
                 last_logged_token_count = output_tokens
 
         async def send_chunk(chunk: bytes):
-            nonlocal chunk_count, received_upstream_data
+            nonlocal chunk_count
             forwarded_chunks = anthropic_deduplicator.feed(chunk) if anthropic_deduplicator else [chunk]
             for forwarded in forwarded_chunks:
                 if not forwarded:
                     continue
-                received_upstream_data = True
                 consume(forwarded)
                 chunk_count += 1
                 yield forwarded
@@ -664,14 +725,7 @@ def stream_generator(
             if stream_iter is None:
                 stream_iter = response.aiter_bytes()
             while True:
-                try:
-                    chunk = await _next_stream_chunk(stream_iter, idle_seconds)
-                except StreamIdleTimeout:
-                    if received_upstream_data:
-                        logger.warning("流式传输空闲超过%ds，主动结束，已完成%d个分片", idle_seconds, chunk_count)
-                        ended_by_idle_timeout = True
-                        break
-                    raise
+                chunk = await _next_stream_chunk(stream_iter, deadline=deadline)
                 if chunk is None:
                     break
                 async for forwarded in send_chunk(chunk):
@@ -682,9 +736,6 @@ def stream_generator(
                     consume(forwarded)
                     chunk_count += 1
                     yield forwarded
-            if ended_by_idle_timeout:
-                yield _stream_end_marker(api_type)
-
             output_tokens = audit_tracker.finish()
             actual_input_tokens = request.state.audit_input_tokens
             total_tokens = request.state.audit_total_tokens
@@ -696,13 +747,18 @@ def stream_generator(
         except asyncio.CancelledError:
             logger.info("流式传输客户端断开，分片数=%d", chunk_count)
             raise
-        except StreamIdleTimeout:
-            logger.warning("流式传输在未收到上游数据前空闲超过%ds", idle_seconds)
+        except (StreamIdleTimeout, httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ReadError) as exc:
+            reason = (
+                f"Upstream stream timed out after {idle_seconds:g}s without model output"
+                if isinstance(exc, (StreamIdleTimeout, httpx.TimeoutException))
+                else f"Upstream stream connection interrupted ({type(exc).__name__})"
+            )
+            request.state.audit_stream_error = reason
+            request.state.audit_stream_status = 504 if isinstance(exc, (StreamIdleTimeout, httpx.TimeoutException)) else 502
+            logger.warning("请求 %s · %s，已转发%d个分片", getattr(request.state, "audit_request_id", "-"), reason, chunk_count)
+            audit_tracker.finish()
+            await record_usage(request.state.audit_total_tokens)
             raise
-        except httpx.RemoteProtocolError as exc:
-            logger.warning("流式传输中断，已完成%d个分片：%s", chunk_count, exc)
-        except httpx.ReadError as exc:
-            logger.warning("流式传输读取错误，已完成%d个分片：%s", chunk_count, exc)
         except Exception as exc:
             logger.exception("流式传输转发失败，已完成%d个分片：%s", chunk_count, exc)
             raise

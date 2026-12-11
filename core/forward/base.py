@@ -1,12 +1,12 @@
 import asyncio
 import logging
-import time
 
+import anyio
 import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
-from core.config import STREAM_IDLE_TIMEOUT_SECONDS
+from core.config import REQUEST_TIMEOUT
 from core.config_manager import get_active_base_url_and_key, get_request_base_url_and_key
 from core.forward.http_client import (
     RETRY_ATTEMPTS,
@@ -24,6 +24,7 @@ from core.forward.http_client import (
     _should_retry_status,
     _with_stream_usage,
     StreamIdleTimeout,
+    StreamOutputDeadline,
     get_http_client,
     stream_generator,
 )
@@ -43,7 +44,6 @@ async def forward_normal(request: Request, payload: dict, path: str, *, api_type
     logger.info("转发请求至 %s，密钥 %s", base_url, _mask_key(api_key))
     last_response = None
     for attempt in range(1, RETRY_ATTEMPTS + 1):
-        started_at = time.monotonic()
         try:
             response = await get_http_client(route).post(target_url, content=_json_bytes(payload), headers=headers)
         except httpx.PoolTimeout as exc:
@@ -75,14 +75,6 @@ async def forward_normal(request: Request, payload: dict, path: str, *, api_type
                 attempt,
                 _max_attempts_for_status(response.status_code),
                 response.text[:1000],
-            )
-            await asyncio.sleep(_retry_delay_seconds(attempt))
-            continue
-        elapsed = time.monotonic() - started_at
-        if response.status_code < 400 and elapsed > STREAM_IDLE_TIMEOUT_SECONDS and attempt < RETRY_ATTEMPTS:
-            logger.warning(
-                "上游非流式耗时 %.1fs 超过 %ds，重试 %d/%d",
-                elapsed, STREAM_IDLE_TIMEOUT_SECONDS, attempt, RETRY_ATTEMPTS,
             )
             await asyncio.sleep(_retry_delay_seconds(attempt))
             continue
@@ -155,9 +147,17 @@ async def forward_stream(request: Request, payload: dict, path: str, *, api_type
     last_error_response = None
     for attempt in range(1, RETRY_ATTEMPTS + 1):
         upstream_cm = None
+        deadline = StreamOutputDeadline(REQUEST_TIMEOUT)
         try:
             upstream_cm = get_http_client(route).stream("POST", target_url, content=_json_bytes(payload), headers=headers)
-            response = await upstream_cm.__aenter__()
+            with anyio.fail_after(deadline.remaining()):
+                response = await upstream_cm.__aenter__()
+            if response.status_code >= 400:
+                try:
+                    with anyio.fail_after(deadline.remaining()):
+                        error_body = await response.aread()
+                finally:
+                    await upstream_cm.__aexit__(None, None, None)
         except httpx.PoolTimeout as exc:
             if _should_retry_exception(attempt):
                 logger.warning("上游流式连接池超时，重试 %d/%d：%s", attempt, RETRY_ATTEMPTS, exc)
@@ -165,7 +165,7 @@ async def forward_stream(request: Request, payload: dict, path: str, *, api_type
                 continue
             logger.error("上游连接池超时：%s", exc)
             raise HTTPException(status_code=503, detail="Upstream connection pool is busy") from exc
-        except httpx.TimeoutException as exc:
+        except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
             if _should_retry_exception(attempt):
                 logger.warning("上游流式请求超时，重试 %d/%d：%s", attempt, RETRY_ATTEMPTS, exc)
                 await asyncio.sleep(_retry_delay_seconds(attempt))
@@ -185,10 +185,6 @@ async def forward_stream(request: Request, payload: dict, path: str, *, api_type
         logger.info("上游流式响应已开始，状态=%s 内容类型=%s", upstream_status, upstream_media_type)
 
         if upstream_status >= 400:
-            try:
-                error_body = await response.aread()
-            finally:
-                await upstream_cm.__aexit__(None, None, None)
             error_text = error_body.decode("utf-8", errors="replace")
             logger.warning("上游流式返回错误 %s 响应体=%s", upstream_status, error_text[:1000])
             last_error_response = JSONResponse(
@@ -209,7 +205,7 @@ async def forward_stream(request: Request, payload: dict, path: str, *, api_type
 
         try:
             prefetched, stream_iter, has_output = await _prefetch_stream_until_output(
-                response, request, api_type, input_tokens,
+                response, request, api_type, input_tokens, idle_timeout=REQUEST_TIMEOUT, deadline=deadline,
             )
         except asyncio.CancelledError:
             await upstream_cm.__aexit__(None, None, None)

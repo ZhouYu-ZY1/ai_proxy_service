@@ -72,6 +72,31 @@ class RequestAuditStorageTests(unittest.TestCase):
 
 
 class RequestAuditForwardingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stream_failure_audit_preserves_timeout_and_network_reason(self):
+        from app import audit_proxy_request
+
+        for status, reason in ((504, 'Upstream stream timed out after 120s without model output'),
+                               (502, 'Upstream stream connection interrupted (ReadError)')):
+            with self.subTest(status=status):
+                request = SimpleNamespace(method='POST', headers={},
+                                          url=SimpleNamespace(path='/v1/chat/completions'),
+                                          state=SimpleNamespace())
+
+                async def interrupted_body():
+                    request.state.audit_stream_status = status
+                    request.state.audit_stream_error = reason
+                    raise RuntimeError('stream interrupted')
+                    yield b''
+
+                response = SimpleNamespace(status_code=200, headers={}, body_iterator=interrupted_body())
+                with patch('app.record_request_audit', new=AsyncMock()) as record:
+                    result = await audit_proxy_request(request, AsyncMock(return_value=response))
+                    with self.assertRaises(RuntimeError):
+                        async for _chunk in result.body_iterator:
+                            pass
+                self.assertEqual(record.await_args.kwargs['status_code'], status)
+                self.assertEqual(record.await_args.kwargs['error_summary'], reason)
+
     def test_client_stream_mode_and_input_tokens_come_from_original_request(self):
         request = SimpleNamespace(state=SimpleNamespace())
 

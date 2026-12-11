@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import json
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -10,8 +11,8 @@ from starlette.requests import ClientDisconnect
 
 from core.forward.http_client import (
     AnthropicToolUseStreamDeduplicator,
-    STREAM_IDLE_TIMEOUT_SECONDS,
     StreamIdleTimeout,
+    StreamOutputDeadline,
     StreamAuditTracker,
     _extract_sse_text,
     _next_stream_chunk,
@@ -366,7 +367,7 @@ class StreamTimeoutHelpersTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(1)
             yield b"late"
 
-        with patch("core.forward.http_client.STREAM_IDLE_TIMEOUT_SECONDS", 0.001):
+        with patch("core.forward.http_client.REQUEST_TIMEOUT", 0.001):
             with self.assertRaises(StreamIdleTimeout):
                 await _next_stream_chunk(chunks())
 
@@ -423,7 +424,7 @@ class StreamTimeoutHelpersTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(payload["stream_options"], {"include_usage": True})
 
-    async def test_idle_stream_after_data_returns_openai_end_marker(self):
+    async def test_idle_stream_after_data_fails_without_fabricating_completion(self):
         request = SimpleNamespace(state=SimpleNamespace(
             audit_started_at=0,
             audit_first_token_latency_ms=None,
@@ -434,22 +435,26 @@ class StreamTimeoutHelpersTests(unittest.IsolatedAsyncioTestCase):
             chunks=[(1, b'data: {"choices":[{"delta":{"content":"late"}}]}\n\n')],
             prefetched=[b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'],
         )
-        with patch("core.forward.http_client.STREAM_IDLE_TIMEOUT_SECONDS", 0.001), \
+        with patch("core.forward.http_client.REQUEST_TIMEOUT", 0.001), \
              patch("core.forward.http_client.record_usage", new=AsyncMock()) as record_usage:
             streaming_response = stream_generator(
                 FakeUpstreamContext(), response, 200, request=request, api_type="openai",
             )
-            body = b"".join([chunk async for chunk in streaming_response.body_iterator])
+            chunks = []
+            with self.assertRaises(StreamIdleTimeout):
+                async for chunk in streaming_response.body_iterator:
+                    chunks.append(chunk)
+            body = b"".join(chunks)
 
         self.assertIn(b"hello", body)
-        self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+        self.assertFalse(body.endswith(b"data: [DONE]\n\n"))
         self.assertGreater(request.state.audit_token_count, 0)
         self.assertEqual(request.state.audit_input_tokens, 0)
         self.assertEqual(request.state.audit_output_tokens, request.state.audit_token_count)
         self.assertEqual(request.state.audit_total_tokens, request.state.audit_output_tokens)
         record_usage.assert_awaited_once()
 
-    async def test_idle_stream_after_data_returns_anthropic_end_marker(self):
+    async def test_idle_stream_after_data_fails_without_anthropic_end_marker(self):
         request = SimpleNamespace(state=SimpleNamespace(
             audit_started_at=0,
             audit_first_token_latency_ms=None,
@@ -457,14 +462,18 @@ class StreamTimeoutHelpersTests(unittest.IsolatedAsyncioTestCase):
             audit_request_id="test-request",
         ))
         response = FakeResponse(chunks=[(1, b"late")], prefetched=[b"event: ping\ndata: {}\n\n"])
-        with patch("core.forward.http_client.STREAM_IDLE_TIMEOUT_SECONDS", 0.001), \
+        with patch("core.forward.http_client.REQUEST_TIMEOUT", 0.001), \
              patch("core.forward.http_client.record_usage", new=AsyncMock()):
             streaming_response = stream_generator(
                 FakeUpstreamContext(), response, 200, request=request, api_type="anthropic",
             )
-            body = b"".join([chunk async for chunk in streaming_response.body_iterator])
+            chunks = []
+            with self.assertRaises(StreamIdleTimeout):
+                async for chunk in streaming_response.body_iterator:
+                    chunks.append(chunk)
+            body = b"".join(chunks)
 
-        self.assertTrue(body.endswith(_stream_end_marker("anthropic")))
+        self.assertFalse(body.endswith(_stream_end_marker("anthropic")))
 
     async def test_responses_tool_call_records_first_output_and_exact_usage(self):
         request = SimpleNamespace(state=SimpleNamespace(
@@ -490,6 +499,127 @@ class StreamTimeoutHelpersTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.state.audit_output_tokens, 10)
         self.assertEqual(request.state.audit_total_tokens, 130)
         record_usage.assert_awaited_once_with(130)
+
+
+class StreamOutputDeadlineTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Load the tokenizer before exercising sub-second network deadlines.
+        from core.token_counter import count_output_tokens
+        count_output_tokens('warm up', 'openai')
+
+    @staticmethod
+    def request():
+        return SimpleNamespace(state=SimpleNamespace(audit_started_at=time.perf_counter()))
+
+    async def test_expired_deadline_rejects_immediately_buffered_data(self):
+        async def buffered():
+            yield b': ping\n\n'
+        deadline = StreamOutputDeadline(120)
+        deadline.expires_at = time.monotonic() - 1
+        with self.assertRaises(StreamIdleTimeout):
+            await _next_stream_chunk(buffered(), deadline=deadline)
+
+    def test_chat_reasoning_and_tool_output_refresh_deadline(self):
+        for delta in ({'reasoning_content': 'thinking'}, {'reasoning': 'thinking'},
+                      {'function_call': {'arguments': '{}'}}, {'refusal': 'refused'}):
+            with self.subTest(delta=delta):
+                deadline = StreamOutputDeadline(120)
+                deadline.expires_at = time.monotonic() + 1
+                deadline.consume(('data: ' + json.dumps({'choices': [{'delta': delta}]}) + '\n\n').encode())
+                self.assertGreater(deadline.remaining(), 100)
+
+    def test_split_utf8_and_multiline_gemini_output_refresh_deadline(self):
+        deadline = StreamOutputDeadline(120)
+        wire = ('data: {"candidates": [\r\ndata: {"content":{"parts":[{"text":"你好"}]}}]}\r\n\r\n').encode()
+        deadline.expires_at = time.monotonic() + 1
+        for value in wire:
+            deadline.consume(bytes([value]))
+        self.assertGreater(deadline.remaining(), 100)
+
+    def test_anthropic_thinking_and_tool_arguments_refresh_deadline(self):
+        for delta in ({'type': 'thinking_delta', 'thinking': 'thinking'},
+                      {'type': 'input_json_delta', 'partial_json': '{"x":1}'}):
+            with self.subTest(delta=delta):
+                deadline = StreamOutputDeadline(120)
+                deadline.expires_at = time.monotonic() + 1
+                deadline.consume(('data: ' + json.dumps({'type': 'content_block_delta', 'delta': delta}) + '\n\n').encode())
+                self.assertGreater(deadline.remaining(), 100)
+
+    async def test_network_failure_is_recorded_separately_from_timeout(self):
+        class BrokenResponse:
+            async def aiter_bytes(self):
+                yield b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+                raise httpx.ReadError('connection reset')
+
+        request = self.request()
+        with patch('core.forward.http_client.record_usage', new=AsyncMock()) as record_usage:
+            streaming = stream_generator(FakeUpstreamContext(), BrokenResponse(), 200, request=request)
+            with self.assertRaises(httpx.ReadError):
+                async for _chunk in streaming.body_iterator:
+                    pass
+        self.assertEqual(request.state.audit_stream_status, 502)
+        self.assertIn('connection interrupted', request.state.audit_stream_error)
+        record_usage.assert_awaited_once()
+
+    async def test_terminal_marker_finishes_without_waiting_for_socket_close(self):
+        output = b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+        response = FakeResponse(chunks=[output, b'data: [DONE]\n\n', (1, b': ping\n\n')])
+        with patch('core.forward.http_client.record_usage', new=AsyncMock()):
+            streaming = stream_generator(FakeUpstreamContext(), response, 200,
+                                         request=self.request(), idle_timeout=0.05)
+            body = b''.join([chunk async for chunk in streaming.body_iterator])
+        self.assertTrue(body.endswith(b'data: [DONE]\n\n'))
+
+    async def test_prefetch_heartbeats_do_not_extend_first_output_deadline(self):
+        response = FakeResponse(chunks=[(0.02, b': heartbeat\n\n')] * 8)
+        with self.assertRaises(StreamIdleTimeout):
+            await _prefetch_stream_until_output(response, self.request(), 'openai', idle_timeout=0.07)
+
+    async def test_continuous_output_can_exceed_configured_total_duration(self):
+        output = b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+        response = FakeResponse(chunks=[(0.03, output)] * 6 + [b'data: [DONE]\n\n'])
+        request = self.request()
+        with patch('core.forward.http_client.record_usage', new=AsyncMock()):
+            streaming = stream_generator(FakeUpstreamContext(), response, 200,
+                                         request=request, idle_timeout=0.08)
+            body = b''.join([chunk async for chunk in streaming.body_iterator])
+        self.assertEqual(body.count(b'hello'), 6)
+
+    async def test_prefetch_handoff_keeps_deadline_and_ignores_heartbeats(self):
+        output = b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+        response = FakeResponse(chunks=[output] + [(0.025, b': ping\n\n')] * 6)
+        request = self.request()
+        chunks, iterator, _ = await _prefetch_stream_until_output(
+            response, request, 'openai', idle_timeout=0.12,
+        )
+        response._prefetched_chunks, response._stream_iter = chunks, iterator
+        await asyncio.sleep(0.085)
+        with patch('core.forward.http_client.record_usage', new=AsyncMock()):
+            streaming = stream_generator(FakeUpstreamContext(), response, 200, request=request)
+            chunks = []
+            with self.assertRaises(StreamIdleTimeout):
+                async for chunk in streaming.body_iterator:
+                    chunks.append(chunk)
+            body = b''.join(chunks)
+        self.assertLessEqual(body.count(b': ping'), 2)
+
+    async def test_collect_heartbeats_do_not_extend_output_deadline(self):
+        from fastapi import HTTPException
+        from core.forward.stream_collect import collect_stream_as_json
+
+        output = b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+        response = FakeResponse(chunks=[output] + [(0.02, b': ping\n\n')] * 8)
+        request = self.request()
+        chunks, iterator, _ = await _prefetch_stream_until_output(
+            response, request, 'openai', idle_timeout=0.07,
+        )
+        response._prefetched_chunks, response._stream_iter = chunks, iterator
+        with patch('core.forward.http_client.REQUEST_TIMEOUT', 0.07):
+            with self.assertRaises(HTTPException) as raised:
+                await collect_stream_as_json(FakeUpstreamContext(), response,
+                                             api_type='openai', path='/v1/chat/completions', request=request)
+        self.assertEqual(raised.exception.status_code, 504)
 
 
 if __name__ == "__main__":

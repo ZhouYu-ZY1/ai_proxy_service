@@ -3,6 +3,7 @@ from functools import wraps
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
+from core.config import REQUEST_TIMEOUT
 from core.config_manager import (
     get_active_image_base_url_and_key,
     get_active_openai_provider_configs,
@@ -54,7 +55,7 @@ def _active_provider_stream_config() -> list[dict]:
     return [{
         "provider_id": provider["id"], "provider": provider, "base_url": provider.get("base_url", ""),
         "api_key": api_key, "slot": 1, "retry_attempts": provider.get("retry_attempts", 3),
-        "timeout_seconds": 300,
+        "timeout_seconds": REQUEST_TIMEOUT,
     }]
 
 

@@ -4,7 +4,7 @@ import json
 
 from fastapi import HTTPException
 
-from core.forward.http_client import StreamAuditTracker, StreamIdleTimeout, _next_stream_chunk
+from core.forward.http_client import StreamAuditTracker, StreamIdleTimeout, StreamOutputDeadline, _next_stream_chunk
 
 
 def _sse_events(chunks: list[bytes]):
@@ -180,6 +180,12 @@ async def collect_stream_as_json(
 ) -> dict:
     """Consume an already-open upstream SSE response and reconstruct a normal JSON body."""
     chunks = list(getattr(response, "_prefetched_chunks", None) or [])
+    deadline = getattr(response, "_stream_deadline", None)
+    if deadline is None:
+        deadline = StreamOutputDeadline(idle_timeout)
+        response._stream_deadline = deadline
+        for chunk in chunks:
+            deadline.consume(chunk)
     audit_tracker = StreamAuditTracker(request, api_type, input_tokens) if request is not None else None
     if audit_tracker is not None:
         for chunk in chunks:
@@ -188,7 +194,7 @@ async def collect_stream_as_json(
     try:
         while True:
             try:
-                chunk = await _next_stream_chunk(stream_iter, idle_timeout)
+                chunk = await _next_stream_chunk(stream_iter, deadline=deadline)
             except StreamIdleTimeout as exc:
                 raise HTTPException(status_code=504, detail="Upstream stream became idle while aggregating response") from exc
             if chunk is None:
