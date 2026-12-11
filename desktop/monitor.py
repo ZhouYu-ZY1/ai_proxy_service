@@ -4,13 +4,16 @@ import codecs
 from contextvars import ContextVar
 from datetime import datetime
 import json
+import re
 import time
 import uuid
+from urllib.parse import urlsplit, urlunsplit
 import httpx
 
+from core.forward.gemini import gemini_model_from_path, gemini_output_text, is_gemini_path, is_gemini_terminal
 from desktop.payloads import display_messages
 from desktop.events import RequestPublisher
-from desktop.live_requests import LiveRequest
+from desktop.live_requests import LiveRequest, without_query_key
 
 current_record = ContextVar('desktop_request', default=None)
 current_upstream = ContextVar('desktop_upstream', default=None)
@@ -21,6 +24,20 @@ PROTOCOL_HEADERS = ('anthropic-version', 'anthropic-beta', 'openai-beta')
 
 def mask_key(value):
     return value[:6] + '••••••' + value[-4:] if len(value) >= 12 else '••••••' if value else '—'
+
+
+def safe_url(value):
+    parsed = urlsplit(str(value))
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, without_query_key(parsed.query), parsed.fragment))
+
+
+def redact_credentials(message):
+    """Sanitize native authentication in HTTPX messages, headers and tracebacks."""
+    message = re.sub(r'''(?i)([?&]key=)[^&\s'"<>]+''', r'\1[REDACTED]', message)
+    message = re.sub(r'''(?i)(["']x-goog-api-key["']\s*,\s*b?)(?:"[^"]*"|'[^']*')''',
+                     r'\1"[REDACTED]"', message)
+    return re.sub(r'''(?i)(x-goog-api-key["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)''',
+                  r'\1[REDACTED]', message)
 
 
 class ResponseReader:
@@ -36,11 +53,13 @@ class ResponseReader:
     def data(self, value):
         if not isinstance(value, dict):
             return
-        usage = value.get('usage') or (value.get('response') or {}).get('usage') or (value.get('message') or {}).get('usage') or {}
-        output = usage.get('output_tokens', usage.get('completion_tokens'))
+        usage = value.get('usageMetadata') or value.get('usage') or (value.get('response') or {}).get('usage') or (value.get('message') or {}).get('usage') or {}
+        output = usage.get('candidatesTokenCount', usage.get('output_tokens', usage.get('completion_tokens')))
         if isinstance(output, (int, float)):
             self.record['tokens'] = max(0, int(output))
-        parts = []
+        parts = [gemini_output_text(value)]
+        if is_gemini_terminal(value):
+            self.ended = True
         for choice in value.get('choices') or []:
             message = choice.get('delta', choice.get('message', {}))
             if isinstance(message.get('content'), str):
@@ -116,11 +135,13 @@ class RequestMonitor:
 
     async def __call__(self, scope, receive, send):
         path = scope.get('path', '')
-        if scope['type'] != 'http' or scope.get('method') != 'POST' or not path.startswith('/v1/') or path.endswith('/count_tokens'):
+        native = path.startswith(('/v1beta/models/', '/v1/models/')) and is_gemini_path(path)
+        if (scope['type'] != 'http' or scope.get('method') != 'POST'
+                or not native and (not path.startswith('/v1/') or path.startswith('/v1/models/') or path.endswith('/count_tokens'))):
             return await self.app(scope, receive, send)
         started = time.perf_counter()
         headers = dict(scope.get('headers', []))
-        record = {'id': uuid.uuid4().hex, 'path': path, 'model': '—', 'actualModel': '—', 'baseUrl': '等待上游连接',
+        record = {'id': uuid.uuid4().hex, 'path': path, 'model': gemini_model_from_path(path) or '—', 'actualModel': '—', 'baseUrl': '等待上游连接',
                   'provider': '—', 'keyName': '', 'keyMasked': '—', 'routeName': '等待连接', 'tokens': 0, 'elapsed': 0, 'retries': 0,
                   'status': 'running', 'time': datetime.now().strftime('%H:%M:%S'), 'startedAt': time.time() * 1000, 'messages': [], 'response': '',
                   'attempts': [], 'error': '', 'replayable': False}
@@ -190,7 +211,7 @@ class RequestMonitor:
                             payload = json.loads(body)
                             if isinstance(payload, dict):
                                 record['rawBody'] = payload
-                                record['model'] = str(payload.get('model', '—'))
+                                record['model'] = gemini_model_from_path(path) or str(payload.get('model', '—'))
                                 record['messages'] = display_messages(payload)
                         except (ValueError, UnicodeError):
                             record['captureNote'] = '此请求不是 JSON 消息请求，仅展示运行信息。'
@@ -260,7 +281,7 @@ class RequestMonitor:
                 await send({'type': 'http.response.body', 'body': error, 'more_body': False})
                 response_finished = True
         except Exception as exc:
-            record['status'], record['error'] = 'failed', str(exc)[:1500]
+            record['status'], record['error'] = 'failed', redact_credentials(str(exc))[:1500]
             raise
         finally:
             client_reader.cancel()
@@ -295,8 +316,8 @@ def upstream_hooks(provider_loader):
             payload = json.loads(request.content)
         except (ValueError, httpx.RequestNotRead):
             payload = {}
-        key = request.headers.get('x-api-key') or request.headers.get('authorization', '').removeprefix('Bearer ')
-        url = str(request.url)
+        key = request.headers.get('x-goog-api-key') or request.headers.get('x-api-key') or request.headers.get('authorization', '').removeprefix('Bearer ') or request.url.params.get('key', '')
+        url = safe_url(request.url)
         provider, base_url, key_name = '上游服务', url, ''
         context = current_upstream.get() or {}
         candidates = []
@@ -315,10 +336,11 @@ def upstream_hooks(provider_loader):
                 if isinstance(entry, dict) and entry.get('key') == key:
                     key_name = entry.get('name') or entry.get('remark') or ''
                     break
-        base_url = context.get('base_url') or base_url
+        base_url = safe_url(context.get('base_url') or base_url)
         route = record.get('_scope', {}).get('state', {}).get('proxy_route')
         route_name = route.name if route is not None else '直连'
-        record.update(provider=provider, baseUrl=base_url, actualModel=str(payload.get('model', record['model'])), keyName=key_name, keyMasked=mask_key(key), routeName=route_name)
+        actual_model = gemini_model_from_path(request.url.path) or context.get('model') or payload.get('model', record['model'])
+        record.update(provider=provider, baseUrl=base_url, actualModel=str(actual_model), keyName=key_name, keyMasked=mask_key(key), routeName=route_name)
         attempt_id = uuid.uuid4().hex
         request.extensions['desktop_attempt_id'] = attempt_id
         record['attempts'].append({'id': attempt_id, 'time': datetime.now().strftime('%H:%M:%S'), 'startedAt': time.time() * 1000,

@@ -35,3 +35,10 @@ ANTHROPIC_MODEL_MAP = {
     "claude-medium": "claude-sonnet-4-6",
     "claude-high": "claude-opus-4-6",
 }
+
+# Gemini 原生接口的 URL 模型别名；请求体中的 contents、图片和工具字段保持原样。
+GEMINI_MODEL_MAP = {
+    "gemini-low": "gemini-2.5-flash-lite",
+    "gemini-medium": "gemini-2.5-flash",
+    "gemini-high": "gemini-2.5-pro",
+}

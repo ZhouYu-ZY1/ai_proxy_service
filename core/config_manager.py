@@ -4,7 +4,7 @@ from core.storage import CONFIG_JSON_PATH, load_config, save_config
 
 CONFIG_DATA_PATH = str(CONFIG_JSON_PATH)
 
-MODEL_MAP_TYPES = ("openai", "anthropic")
+MODEL_MAP_TYPES = ("openai", "anthropic", "gemini")
 OTHER_MODEL_MODES = {"passthrough", "override"}
 
 
@@ -28,6 +28,7 @@ def sanitize_archived_provider_references(data: dict) -> dict:
     for key in (
         "active_openai_providers",
         "active_anthropic_providers",
+        "active_gemini_providers",
         "active_image_providers",
         "active_message_providers",
     ):
@@ -43,12 +44,27 @@ def sanitize_archived_provider_references(data: dict) -> dict:
     return data
 
 
+def _default_gemini_model_map() -> dict:
+    from core import config
+
+    initial = getattr(config, "GEMINI_MODEL_MAP", {
+        "gemini-low": "gemini-2.5-flash-lite",
+        "gemini-medium": "gemini-2.5-flash",
+        "gemini-high": "gemini-2.5-pro",
+    })
+    return {tier: initial.get(f"gemini-{tier}", "") for tier in ("low", "medium", "high")}
+
+
 def normalize_model_map(model_map: dict | None) -> dict:
     """Return a runtime-safe model map while preserving existing fields."""
     normalized = dict(model_map) if isinstance(model_map, dict) else {}
     for api_type in MODEL_MAP_TYPES:
         raw_section = normalized.get(api_type)
         section = dict(raw_section) if isinstance(raw_section, dict) else {}
+        if api_type == "gemini":
+            defaults = _default_gemini_model_map() if api_type not in normalized else {}
+            for tier in ("low", "medium", "high"):
+                section.setdefault(tier, defaults.get(tier, ""))
         raw_other = section.get("other")
 
         if isinstance(raw_other, dict):
@@ -97,10 +113,7 @@ def validate_model_map(model_map: dict) -> dict:
 def get_model_map(data: dict = None) -> dict:
     if data is None:
         data = load_config_data()
-    default = {
-        "openai": {"low": "", "medium": "", "high": ""},
-        "anthropic": {"low": "", "medium": "", "high": ""},
-    }
+    default = {api_type: {"low": "", "medium": "", "high": ""} for api_type in MODEL_MAP_TYPES if api_type != "gemini"}
     return normalize_model_map(data.get("model_map") or default)
 
 
@@ -118,6 +131,7 @@ def get_provider_model_map(provider_id: str = None) -> dict:
             "medium": ANTHROPIC_MODEL_MAP.get("claude-medium", ""),
             "high": ANTHROPIC_MODEL_MAP.get("claude-high", ""),
         },
+        "gemini": _default_gemini_model_map(),
     }
 
     data = load_config_data()
@@ -261,6 +275,11 @@ def get_active_anthropic_provider_configs() -> list[dict]:
     return _build_provider_configs(items, data)
 
 
+def get_active_gemini_provider_configs() -> list[dict]:
+    data = load_config_data()
+    return _build_provider_configs(data.get("active_gemini_providers") or [], data)
+
+
 def get_active_message_provider_configs() -> list[dict]:
     """已废弃，保留向后兼容。新代码请用 get_active_openai_provider_configs / get_active_anthropic_provider_configs。"""
     data = load_config_data()
@@ -274,11 +293,12 @@ def get_active_message_timeout(api_type: str = "openai") -> int:
     取值与网页为该 slot 配置的「超时」一致；未配置 slot 时退回全局默认超时，
     避免各处写死固定秒数。
     """
-    configs = (
-        get_active_anthropic_provider_configs()
-        if api_type == "anthropic"
-        else get_active_openai_provider_configs()
-    )
+    getter = {
+        "openai": get_active_openai_provider_configs,
+        "anthropic": get_active_anthropic_provider_configs,
+        "gemini": get_active_gemini_provider_configs,
+    }.get(api_type, get_active_openai_provider_configs)
+    configs = getter()
     if not configs:
         return REQUEST_TIMEOUT
     try:

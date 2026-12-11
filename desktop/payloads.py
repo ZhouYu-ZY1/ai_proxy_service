@@ -1,4 +1,4 @@
-"""Lossless display/edit mapping for the three supported conversation protocols."""
+"""Lossless display/edit mapping for supported conversation protocols."""
 from copy import deepcopy
 import json
 
@@ -9,10 +9,13 @@ def text(value):
 
 def display_messages(body):
     result = []
-    for field in ('system', 'instructions'):
+    for field in ('system', 'instructions', 'systemInstruction'):
         if field in body:
-            result.append({'role': 'system', 'name': '', 'content': text(body[field]), 'source': field})
-    field = 'messages' if 'messages' in body else 'input'
+            value = body[field]
+            if field == 'systemInstruction' and isinstance(value, dict) and 'parts' in value:
+                value = value['parts']
+            result.append({'role': 'system', 'name': '', 'content': text(value), 'source': field})
+    field = 'contents' if 'contents' in body else 'messages' if 'messages' in body else 'input'
     items = body.get(field, [])
     if isinstance(items, str):
         return result + [{'role': 'user', 'name': '', 'content': items, 'source': field}]
@@ -21,11 +24,11 @@ def display_messages(body):
     for index, item in enumerate(items):
         if not isinstance(item, dict):
             continue
-        role = item.get('role', 'tool' if item.get('type', '').endswith('_output') else 'assistant')
-        role = 'system' if role == 'developer' else role
+        role = item.get('role', 'user' if field == 'contents' else 'tool' if item.get('type', '').endswith('_output') else 'assistant')
+        role = 'system' if role == 'developer' else 'assistant' if role == 'model' else role
         if role not in ('system', 'user', 'assistant', 'tool'):
             role = 'tool'
-        content = item.get('content')
+        content = item.get('parts' if field == 'contents' else 'content')
         result.append({'role': role, 'name': str(item.get('name', '')), 'content': text(content if content is not None else item), 'source': f'{field}:{index}'})
     return result
 
@@ -56,13 +59,17 @@ def replay_body(original, messages):
             raise ValueError('结构化消息的 JSON 类型不能改变。')
         return parsed
 
-    for field in ('system', 'instructions'):
+    for field in ('system', 'instructions', 'systemInstruction'):
         if field in original:
             if field in supplied:
-                result[field] = changed(field, original[field])
+                value = original[field]
+                if field == 'systemInstruction' and isinstance(value, dict) and 'parts' in value:
+                    result[field]['parts'] = changed(field, value['parts'])
+                else:
+                    result[field] = changed(field, value)
             else:
                 result.pop(field, None)
-    field = 'messages' if 'messages' in original else 'input'
+    field = 'contents' if 'contents' in original else 'messages' if 'messages' in original else 'input'
     items = original.get(field, [])
     if isinstance(items, str):
         result[field] = supplied.get(field, '')
@@ -73,10 +80,11 @@ def replay_body(original, messages):
             if source not in supplied:
                 continue
             edited = deepcopy(item)
-            if item.get('content') is None:
+            content_field = 'parts' if field == 'contents' else 'content'
+            if item.get(content_field) is None:
                 edited = changed(source, item)
             else:
-                edited['content'] = changed(source, item['content'])
+                edited[content_field] = changed(source, item[content_field])
             result[field].append(edited)
     if not any(item['role'] == 'user' and item['content'].strip() for item in display_messages(result)):
         raise ValueError('至少保留一条非空用户消息。')

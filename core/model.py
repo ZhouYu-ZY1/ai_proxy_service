@@ -58,6 +58,23 @@ def prepare_anthropic_body(body: dict, process_system_prompt: bool = False, prov
     return payload, target_model
 
 
+def prepare_gemini_body(
+    body: dict,
+    request_model: str,
+    provider: dict = None,
+    override_model: str = None,
+) -> tuple[dict, str]:
+    """Resolve Gemini's URL model while preserving its native request body."""
+    payload = {**body}
+    provider = provider if provider is not None else get_active_provider()
+    provider_id = provider["id"] if provider else None
+    model_map = get_provider_model_map(provider_id)
+    target_model = _resolve_model(request_model, model_map.get("gemini", {}), "gemini-", override_model)
+    if not target_model:
+        raise ValueError(f"Gemini 接口不支持模型: {request_model}")
+    return payload, target_model
+
+
 def _stringify_content(content) -> str:
     if isinstance(content, str):
         return content

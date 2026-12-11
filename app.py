@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -13,6 +14,8 @@ from core.forward import close_http_client, init_http_client
 from core.routes.admin import STATIC_DIR, router as admin_router
 from core.routes.images import router as images_router
 from core.routes.proxy import router as proxy_router
+from core.routes.gemini import router as gemini_router
+from core.forward.gemini import is_gemini_path
 from core.storage import DATABASE_PATH, initialize_storage
 from core.usage_stats import record_request_audit
 
@@ -45,6 +48,30 @@ class StreamProgressHandler(logging.StreamHandler):
             self.handleError(record)
 
 
+class QueryKeyLogFilter(logging.Filter):
+    """Redact URL query credentials without changing Uvicorn's access arguments."""
+
+    _query_key = re.compile(r'''([?&]key=)[^&\s'"<>]*''', re.IGNORECASE)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        def redact(value):
+            text = str(value)
+            safe = self._query_key.sub(r'\1[REDACTED]', text)
+            return safe if safe != text else value
+
+        record.msg = redact(record.msg)
+        if isinstance(record.args, dict):
+            record.args = {key: redact(value) for key, value in record.args.items()}
+        elif record.args:
+            record.args = tuple(redact(value) for value in record.args)
+        return True
+
+
+query_key_log_filter = QueryKeyLogFilter()
+for name in ('uvicorn.access', 'httpx'):
+    logging.getLogger(name).addFilter(query_key_log_filter)
+
+
 console_handler = StreamProgressHandler()
 console_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
 logging.basicConfig(level=logging.INFO, handlers=[console_handler])
@@ -58,8 +85,8 @@ async def lifespan(app: FastAPI):
     logger.info("AI 代理服务启动：http://%s:%s", HOST, PORT)
     logger.info("配置数据库：%s", DATABASE_PATH)
     logger.info("配置管理页面：http://%s:%s/admin", HOST, PORT)
-    logger.info("支持接口：/v1/chat/completions、/v1/responses、/v1/messages、/v1/images/generations、/v1/images/edits")
-    logger.info("对外模型：openai-low/medium/high、claude-low/medium/high")
+    logger.info("支持接口：/v1/chat/completions、/v1/responses、/v1/messages、/v1beta/models/{model}:generateContent、/v1beta/models/{model}:streamGenerateContent、/v1/images/generations、/v1/images/edits")
+    logger.info("对外模型：openai-low/medium/high、claude-low/medium/high、gemini-low/medium/high")
     yield
     await close_http_client()
     logger.info("AI 代理服务已关闭")
@@ -78,7 +105,10 @@ def _audit_access_key(request) -> dict:
 @app.middleware("http")
 async def audit_proxy_request(request, call_next):
     """Record actual proxy outcomes without retaining request content."""
-    is_proxy_call = request.method == "POST" and request.url.path.startswith("/v1/") and not request.url.path.endswith("/count_tokens")
+    path = request.url.path
+    is_proxy_call = request.method == "POST" and (
+        (path.startswith("/v1/") and not path.endswith("/count_tokens")) or is_gemini_path(path)
+    )
     if not is_proxy_call:
         return await call_next(request)
 
@@ -154,6 +184,7 @@ app.add_middleware(
 )
 
 app.include_router(proxy_router)
+app.include_router(gemini_router)
 app.include_router(admin_router)
 app.include_router(images_router)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

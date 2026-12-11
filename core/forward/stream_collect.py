@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 
 from fastapi import HTTPException
@@ -123,8 +124,49 @@ def _merge_openai_responses(events):
     return None
 
 
+def _merge_gemini(events):
+    result = {}
+    candidates = {}
+    for _, data in events:
+        if not isinstance(data, dict):
+            continue
+        result.update(copy.deepcopy({key: value for key, value in data.items() if key != "candidates"}))
+        for position, candidate in enumerate(data.get("candidates") or []):
+            if not isinstance(candidate, dict):
+                continue
+            index = candidate.get("index", position)
+            target = candidates.setdefault(index, {"index": index})
+            target.update(copy.deepcopy({key: value for key, value in candidate.items() if key != "content"}))
+            content = candidate.get("content")
+            if not isinstance(content, dict):
+                continue
+            merged_content = target.setdefault("content", {})
+            merged_content.update(copy.deepcopy({key: value for key, value in content.items() if key != "parts"}))
+            parts = merged_content.setdefault("parts", [])
+            for part in content.get("parts") or []:
+                if not isinstance(part, dict):
+                    parts.append(copy.deepcopy(part))
+                    continue
+                # Only adjacent plain text deltas with identical metadata may coalesce.
+                # Tool calls and signatures retain their exact part boundaries.
+                previous = parts[-1] if parts else None
+                metadata = {key: value for key, value in part.items() if key != "text"}
+                if (isinstance(previous, dict) and isinstance(part.get("text"), str)
+                        and isinstance(previous.get("text"), str)
+                        and "thoughtSignature" not in part and "thoughtSignature" not in previous
+                        and {key: value for key, value in previous.items() if key != "text"} == metadata):
+                    previous["text"] += part["text"]
+                else:
+                    parts.append(copy.deepcopy(part))
+    if candidates:
+        result["candidates"] = [candidates[index] for index in sorted(candidates)]
+    return result or None
+
+
 def merge_sse_response(chunks: list[bytes], api_type: str, path: str) -> dict | None:
     events = list(_sse_events(chunks))
+    if api_type == "gemini":
+        return _merge_gemini(events)
     if api_type == "anthropic":
         return _merge_anthropic(events)
     if path == "/v1/responses":

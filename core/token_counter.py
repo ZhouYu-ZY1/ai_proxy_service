@@ -26,6 +26,10 @@ def _get_encoder(api_type: str) -> tiktoken.Encoding:
 
 
 def api_type_from_path(path: str) -> str:
+    from core.forward.gemini import is_gemini_path
+
+    if is_gemini_path(path):
+        return "gemini"
     if "/v1/messages" in path:
         return "anthropic"
     return "openai"
@@ -95,6 +99,17 @@ def count_input_tokens(payload: dict, api_type: str) -> int:
             key: value for key, value in payload.items()
             if key not in excluded and value is not None
         }
+        if api_type == "gemini":
+            def without_binary(value):
+                if isinstance(value, list):
+                    return [without_binary(item) for item in value]
+                if isinstance(value, dict):
+                    return {
+                        key: without_binary(item) for key, item in value.items()
+                        if key not in {"inlineData", "inline_data", "thoughtSignature", "thought_signature"}
+                    }
+                return value
+            material = without_binary(material)
         text = json.dumps(material, ensure_ascii=False, separators=(",", ":"))
         return len(encoder.encode(text)) if material else 0
     except Exception:
@@ -126,6 +141,8 @@ def extract_usage_token_counts(data: dict) -> tuple[int | None, int | None, int 
         None,
     )
     if usage is None:
+        usage = data.get("usageMetadata")
+    if not isinstance(usage, dict):
         return None, None, None
 
     def first_count(*keys: str) -> int | None:
@@ -138,7 +155,7 @@ def extract_usage_token_counts(data: dict) -> tuple[int | None, int | None, int 
                     continue
         return None
 
-    input_tokens = first_count("input_tokens", "prompt_tokens")
+    input_tokens = first_count("input_tokens", "prompt_tokens", "promptTokenCount")
     # Anthropic 的 usage.input_tokens 只统计「未命中缓存」的部分，命中/写入缓存的提示词
     # 分别记在 cache_read_input_tokens 与 cache_creation_input_tokens 中。
     # Claude 客户端普遍开启提示词缓存，若不累加这两项，入参 token 会退化成个位数。
@@ -156,8 +173,8 @@ def extract_usage_token_counts(data: dict) -> tuple[int | None, int | None, int 
         if cached:
             input_tokens = (input_tokens or 0) + cached
 
-    output_tokens = first_count("output_tokens", "completion_tokens")
-    total_tokens = first_count("total_tokens")
+    output_tokens = first_count("output_tokens", "completion_tokens", "candidatesTokenCount")
+    total_tokens = first_count("total_tokens", "totalTokenCount")
     if total_tokens is None and input_tokens is not None and output_tokens is not None:
         total_tokens = input_tokens + output_tokens
     return input_tokens, output_tokens, total_tokens
@@ -168,6 +185,11 @@ def count_tokens_from_response(response_text: str, api_type: str) -> int:
         data = json.loads(response_text)
     except (json.JSONDecodeError, ValueError):
         return count_output_tokens(response_text, api_type)
+
+    if api_type == "gemini":
+        from core.forward.gemini import gemini_output_text
+
+        return count_output_tokens(gemini_output_text(data), api_type) if isinstance(data, dict) else 0
 
     generated_values = []
     for choice in data.get("choices") or []:
@@ -219,6 +241,7 @@ def resolve_response_token_counts(
     usage_input, usage_output, usage_total = extract_usage_token_counts(data)
     input_tokens = usage_input if usage_input is not None else max(int(fallback_input_tokens or 0), 0)
     local_output_tokens = count_tokens_from_response(response_text, api_type)
-    output_tokens = usage_output if usage_output is not None and usage_output > 0 else local_output_tokens
-    total_tokens = usage_total if usage_total is not None and output_tokens == usage_output else input_tokens + output_tokens
+    exact_gemini_usage = api_type == "gemini" and usage_output is not None
+    output_tokens = usage_output if usage_output is not None and (usage_output > 0 or exact_gemini_usage) else local_output_tokens
+    total_tokens = usage_total if usage_total is not None and (api_type == "gemini" or output_tokens == usage_output) else input_tokens + output_tokens
     return input_tokens, output_tokens, total_tokens

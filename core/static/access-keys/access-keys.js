@@ -1,3 +1,5 @@
+const ACCESS_KEY_PROTOCOLS = ["openai", "anthropic", "gemini"];
+const ACCESS_KEY_SLOT_TARGETS = {openai: "accessKeySlotsOpenai", anthropic: "accessKeySlotsAnthropic", gemini: "accessKeySlotsGemini"};
 let accessKeyItems = [];
 let accessKeyProviders = [];
 let accessKeyDraft = null;
@@ -23,7 +25,7 @@ async function accessKeyRequest(path, options = {}) {
 }
 
 function accessKeyProtocolSummary(slots) {
-    if (!slots.length) return '<span class="access-key-muted">未配置 · 不可访问</span>';
+    if (!slots?.length) return '<span class="access-key-muted">未配置 · 不可访问</span>';
     return slots.map((slot, index) => {
         const provider = accessKeyProviders.find(item => item.id === slot.provider_id);
         const invalid = !provider || provider.archived;
@@ -48,7 +50,7 @@ function renderAccessKeys() {
         <article class="access-key-card ${item.enabled ? '' : 'is-disabled'}">
             <div class="access-key-card-heading"><div><h3>${accessKeyEscape(item.name)} <span class="access-key-badge ${item.enabled ? "is-enabled" : ""}">${item.enabled ? "已启用" : "已禁用"}</span></h3><code>${accessKeyEscape(item.masked_key)}</code></div>
                 <div class="access-key-actions">${item.can_copy === false ? `<button class="btn btn-outline" type="button" onclick="recoverAccessKey(${index})">补录原 Key</button>` : `<button class="btn btn-outline" type="button" onclick="copyAccessKey(${index}, this)">复制 Key</button>`}<button class="btn btn-outline" type="button" onclick="editAccessKey(${index})">编辑</button><button class="btn btn-ghost" type="button" onclick="toggleAccessKey(${index})">${item.enabled ? "禁用" : "启用"}</button><button class="btn btn-ghost access-key-error" type="button" onclick="removeAccessKey(${index})">删除</button></div></div>
-            <div class="access-key-protocols"><div><h4>OpenAI</h4>${accessKeyProtocolSummary(item.openai)}</div><div><h4>Claude / Anthropic</h4>${accessKeyProtocolSummary(item.anthropic)}</div></div>
+            <div class="access-key-protocols"><div><h4>OpenAI</h4>${accessKeyProtocolSummary(item.openai)}</div><div><h4>Claude / Anthropic</h4>${accessKeyProtocolSummary(item.anthropic)}</div><div><h4>Gemini 原生</h4>${accessKeyProtocolSummary(item.gemini)}</div></div>
             ${item.invalid_providers.length ? '<p class="access-key-error">部分服务商已删除或归档，请重新选择；该 Key 不会回退到通用配置。</p>' : ""}
             ${item.invalid_provider_keys?.length ? '<p class="access-key-error">部分槽位指定的服务商 Key 已失效，这些槽位不会自动改用其他 Key，请重新选择。</p>' : ""}
         </article>`;}).join("") : accessKeyItems.length
@@ -71,7 +73,8 @@ async function initAccessKeysPage() {
 function editAccessKey(index) {
     const item = accessKeyItems[index];
     accessKeyEditingId = item?.id || null;
-    accessKeyDraft = JSON.parse(JSON.stringify(item || {name: "", enabled: true, openai: [], anthropic: []}));
+    accessKeyDraft = JSON.parse(JSON.stringify(item || {name: "", enabled: true, openai: [], anthropic: [], gemini: []}));
+    ACCESS_KEY_PROTOCOLS.forEach(protocol => { accessKeyDraft[protocol] ||= []; });
     accessKeyCustomModelSlots = new WeakSet();
     document.getElementById("accessKeyEditorTitle").textContent = item ? "编辑专用 Key" : "新增专用 Key";
     document.getElementById("accessKeyName").value = accessKeyDraft.name;
@@ -82,11 +85,10 @@ function editAccessKey(index) {
     keyInput.placeholder = item ? "Key 创建后不可修改" : "留空自动生成安全随机 Key";
     document.getElementById("accessKeyValueHint").textContent = item ? "Key 创建后不可修改；名称、服务商、模型和启用状态仍可编辑。可在列表中随时复制 Key。" : "Key 创建后不可修改，保存后可随时在列表中复制。";
     document.getElementById("accessKeyFormError").hidden = true;
-    renderAccessKeySlots("openai");
-    renderAccessKeySlots("anthropic");
+    ACCESS_KEY_PROTOCOLS.forEach(renderAccessKeySlots);
     document.getElementById("accessKeyEditor").classList.add("show");
     document.getElementById("accessKeyName").focus();
-    for (const protocol of ["openai", "anthropic"]) {
+    for (const protocol of ACCESS_KEY_PROTOCOLS) {
         accessKeyDraft[protocol].forEach((slot, index) => {
             if (slot.model_mode === "fixed") void loadAccessKeyModels(protocol, index);
         });
@@ -104,7 +106,7 @@ function renderAccessKeyModel(slot, protocol, index) {
     const models = [...new Set([
         ...["low", "medium", "high"].map(tier => configured[tier]),
         configured.other?.mode === "override" ? configured.other.model : "",
-        ...(fetched?.models?.[protocol === "openai" ? "openai_models" : "anthropic_models"] || []),
+        ...(fetched?.models?.[`${protocol}_models`] || []),
     ].filter(model => typeof model === "string" && model.trim()))];
     const custom = accessKeyCustomModelSlots.has(slot) || Boolean(slot.model && !models.includes(slot.model));
     const id = `accessKeyModel-${protocol}-${index}`;
@@ -143,8 +145,7 @@ async function loadAccessKeyModels(protocol, index, refresh = false) {
     } finally {
         state.loading = false;
         if (accessKeyDraft) {
-            renderAccessKeySlots("openai");
-            renderAccessKeySlots("anthropic");
+            ACCESS_KEY_PROTOCOLS.forEach(renderAccessKeySlots);
         }
     }
 }
@@ -159,10 +160,11 @@ function setAccessKeyModel(protocol, index, value) {
 }
 
 function renderAccessKeySlots(protocol) {
-    const target = document.getElementById(protocol === "openai" ? "accessKeySlotsOpenai" : "accessKeySlotsAnthropic");
+    const target = document.getElementById(ACCESS_KEY_SLOT_TARGETS[protocol]);
+    if (!target) return;
     const active = document.activeElement;
     const focus = active?.id?.startsWith(`accessKeyCustom-${protocol}-`) ? {id: active.id, start: active.selectionStart, end: active.selectionEnd} : null;
-    const slots = accessKeyDraft[protocol];
+    const slots = accessKeyDraft[protocol] || [];
     target.innerHTML = slots.length ? slots.map((slot, index) => {
         const providers = accessKeyProviders.filter(item => !item.archived).sort((a, b) =>
             Number(b.id === slot.provider_id) - Number(a.id === slot.provider_id)
@@ -230,7 +232,7 @@ async function saveAccessKey() {
         const payload = {
             name: document.getElementById("accessKeyName").value.trim(),
             enabled: document.getElementById("accessKeyEnabled").checked,
-            openai: accessKeyDraft.openai, anthropic: accessKeyDraft.anthropic,
+            openai: accessKeyDraft.openai, anthropic: accessKeyDraft.anthropic, gemini: accessKeyDraft.gemini || [],
         };
         if (!accessKeyEditingId) payload.key = document.getElementById("accessKeyValue").value.trim();
         const result = await accessKeyRequest(`/access-keys${accessKeyEditingId ? `/${encodeURIComponent(accessKeyEditingId)}` : ""}`, {

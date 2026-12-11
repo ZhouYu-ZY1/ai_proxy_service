@@ -1,4 +1,5 @@
 import asyncio
+import codecs
 import json
 import logging
 import time
@@ -19,6 +20,7 @@ from core.config import (
 )
 from core.token_counter import count_output_tokens, extract_usage_token_counts
 from core.usage_stats import record_usage
+from core.forward.gemini import build_gemini_url, gemini_output_text, has_gemini_output, is_gemini_path, is_gemini_terminal
 from core.forward.proxy_manager import ProxyRoute, wrap_via_url_proxy
 
 logger = logging.getLogger("ai_proxy_service")
@@ -136,6 +138,8 @@ def _mask_key(key: str) -> str:
 
 
 def _build_target_url(base_url: str, path: str, route: ProxyRoute | None = None) -> str:
+    if is_gemini_path(path):
+        return build_gemini_url(base_url, path, route)
     target = urljoin(base_url.rstrip("/") + "/", path.lstrip("/"))
     if route is not None and route.is_url_proxy and route.url_gateway:
         return wrap_via_url_proxy(route.url_gateway, target)
@@ -156,17 +160,23 @@ def _build_forward_headers(
     api_key: str,
     is_stream: bool = False,
     route: ProxyRoute | None = None,
+    api_type: str | None = None,
 ) -> dict:
-    headers = dict(request.headers)
+    headers = {key.lower(): value for key, value in request.headers.items()}
     headers_to_remove = ["host", "connection", "content-length", "transfer-encoding"]
     for key in headers_to_remove:
         headers.pop(key, None)
-    auth_headers_to_remove = ["authorization", "x-api-key"]
+    auth_headers_to_remove = ["authorization", "x-api-key", "x-goog-api-key"]
     for key in auth_headers_to_remove:
         headers.pop(key, None)
+    scope = getattr(request, "scope", {})
+    gemini = api_type == "gemini" or is_gemini_path(scope.get("path", ""))
     if api_key:
-        headers["authorization"] = f"Bearer {api_key}"
-        headers["x-api-key"] = api_key
+        if gemini:
+            headers["x-goog-api-key"] = api_key
+        else:
+            headers["authorization"] = f"Bearer {api_key}"
+            headers["x-api-key"] = api_key
     return _apply_url_proxy_auth(headers, route)
 
 
@@ -330,12 +340,12 @@ async def _prefetch_stream_until_output(
         chunk = await _next_stream_chunk(stream_iter, idle_timeout)
         if chunk is None:
             tracker.finish()
-            return chunks, stream_iter, tracker.has_output
+            return chunks, stream_iter, tracker.has_output or tracker.has_terminal_response
         if not chunk:
             continue
         chunks.append(chunk)
         tracker.consume(chunk)
-        if tracker.has_output:
+        if tracker.has_output or tracker.has_terminal_response:
             return chunks, stream_iter, True
 
 
@@ -362,6 +372,8 @@ async def _next_stream_chunk(stream_iter, idle_timeout: float | None = None):
 
 
 def _stream_end_marker(api_type: str) -> bytes:
+    if api_type == "gemini":
+        return b""
     if api_type == "anthropic":
         return b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
     return b"data: [DONE]\n\n"
@@ -412,7 +424,7 @@ def _decode_sse_data(line: str) -> dict | None:
 def _extract_sse_data_text(data: dict) -> str:
     """Extract generated text, reasoning, and tool arguments for local fallback counts."""
 
-    parts = []
+    parts = [gemini_output_text(data)]
     for choice in data.get("choices") or []:
         delta = choice.get("delta") or {}
         content = delta.get("content")
@@ -468,6 +480,8 @@ def _extract_sse_text(line: str) -> str:
 
 def _has_sse_model_output(data: dict) -> bool:
     """Return whether this event carries generated output rather than lifecycle metadata."""
+    if has_gemini_output(data):
+        return True
     for choice in data.get("choices") or []:
         delta = choice.get("delta") or {}
         content = delta.get("content")
@@ -515,9 +529,13 @@ class StreamAuditTracker:
         self.input_tokens = input_tokens
         self.output_text = ""
         self.text_buffer = ""
+        self.data_lines = []
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.usage_input_tokens = None
         self.usage_output_tokens = None
+        self.usage_total_tokens = None
         self.has_output = False
+        self.has_terminal_response = False
         request.state.audit_upstream_stream = True
         _set_audit_token_counts(request, input_tokens, 0)
 
@@ -525,6 +543,8 @@ class StreamAuditTracker:
         data = _decode_sse_data(line)
         if data is None:
             return
+        if self.api_type == "gemini" and is_gemini_terminal(data):
+            self.has_terminal_response = True
         self.output_text += _extract_sse_data_text(data)
         if _has_sse_model_output(data):
             self.has_output = True
@@ -535,42 +555,55 @@ class StreamAuditTracker:
             self.request.state.audit_first_token_latency_ms = round(
                 (time.perf_counter() - self.request.state.audit_started_at) * 1000
             )
-        usage_input, usage_output, _ = extract_usage_token_counts(data)
+        usage_input, usage_output, total_tokens = extract_usage_token_counts(data)
         if usage_input is not None:
             # Anthropic 在 message_start 给出完整入参（含缓存命中），message_delta 可能只回传
             # 未命中缓存的 input_tokens，直接覆盖会把入参统计打回个位数，故取最大值。
             self.usage_input_tokens = max(usage_input, self.usage_input_tokens or 0)
+        if total_tokens is not None:
+            self.usage_total_tokens = max(total_tokens, self.usage_total_tokens or 0)
         # 开始事件可能携带非零占位用量；实际产出前不采纳，避免空输出重试显示虚假计数。
-        if usage_output is not None and self.has_output and data.get("type") != "message_start":
+        if usage_output is not None and (self.has_output or self.api_type == "gemini") and data.get("type") != "message_start":
             self.usage_output_tokens = usage_output
 
-    def consume(self, chunk: bytes) -> int:
-        self.text_buffer += chunk.decode("utf-8", errors="ignore")
-        lines = self.text_buffer.splitlines(keepends=True)
-        if lines and not lines[-1].endswith(("\n", "\r")):
-            self.text_buffer = lines.pop()
-        else:
-            self.text_buffer = ""
-        for line in lines:
+    def _consume_event_line(self, line: str) -> None:
+        if self.api_type != "gemini":
             self._consume_line(line)
+            return
+        line = line.rstrip("\r\n")
+        if line.startswith("data:"):
+            self.data_lines.append(line[5:].lstrip(" "))
+        elif not line and self.data_lines:
+            self._consume_line("data: " + "\n".join(self.data_lines))
+            self.data_lines.clear()
+
+    def consume(self, chunk: bytes) -> int:
+        self.text_buffer += self.decoder.decode(chunk, final=False)
+        while "\n" in self.text_buffer:
+            line, self.text_buffer = self.text_buffer.split("\n", 1)
+            self._consume_event_line(line)
         return self._update_counts()
 
     def finish(self) -> int:
+        self.text_buffer += self.decoder.decode(b"", final=True)
         if self.text_buffer:
-            self._consume_line(self.text_buffer)
+            self._consume_event_line(self.text_buffer)
             self.text_buffer = ""
+        self._consume_event_line("")
         return self._update_counts()
 
     def _update_counts(self) -> int:
         input_tokens = self.usage_input_tokens if self.usage_input_tokens is not None else self.input_tokens
-        if not self.has_output:
+        if self.api_type == "gemini" and self.usage_output_tokens is not None:
+            output_tokens = self.usage_output_tokens
+        elif not self.has_output:
             output_tokens = 0
         elif self.usage_output_tokens is not None and self.usage_output_tokens > 0:
             output_tokens = self.usage_output_tokens
         else:
             # 实际产出后用本地估算更新进度，直到上游返回有效用量。
             output_tokens = count_output_tokens(self.output_text, self.api_type)
-        _set_audit_token_counts(self.request, input_tokens, output_tokens)
+        _set_audit_token_counts(self.request, input_tokens, output_tokens, self.usage_total_tokens if self.api_type == "gemini" else None)
         return output_tokens
 
 

@@ -10,12 +10,13 @@ let providerSearchKeyword = "";
 let editingModelMapProviderId = null;
 let editingModelMapDraft = null;
 let draftProviderModelMap = null;
-let fetchedProviderModels = { openai: [], anthropic: [] };
+let fetchedProviderModels = { openai: [], anthropic: [], gemini: [] };
 
 const PROVIDER_TAGS = [
     { value: "checkin", label: "可签到" },
     { value: "claude", label: "Claude" },
     { value: "openai", label: "OpenAI" },
+    { value: "gemini", label: "Gemini" },
     { value: "image", label: "可生图" },
 ];
 
@@ -40,6 +41,7 @@ function getProviderTags(provider) {
     if (text.includes("签到")) tags.push("checkin");
     if (text.includes("claude") || text.includes("anthropic")) tags.push("claude");
     if (text.includes("openai") || text.includes("gpt") || text.includes("codex")) tags.push("openai");
+    if (text.includes("gemini") || text.includes("generativelanguage.googleapis.com")) tags.push("gemini");
     if (text.includes("生图")) tags.push("image");
     return tags;
 }
@@ -82,6 +84,46 @@ const ANTHROPIC_MODELS = [
     "claude-sonnet-4-6",
 ];
 
+const GEMINI_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"];
+const MODEL_PROTOCOLS = ["openai", "anthropic", "gemini"];
+
+function ensureGeminiModelControls() {
+    if (!document.getElementById("providerTag-gemini")) {
+        document.querySelector("#providerModal .provider-tag-options")?.insertAdjacentHTML("beforeend",
+            '<label class="provider-tag-option"><input type="checkbox" id="providerTag-gemini" value="gemini"><span>Gemini</span></label>');
+    }
+    if (document.getElementById("modal-combo-gemini-high")) return;
+    const grid = document.querySelector("#providerModelMapModal .model-map-grid");
+    if (!grid) return;
+    const row = (tier, label) => `
+        <div class="model-map-row${tier === "other" ? " other-model-target" : ""}"${tier === "other" ? ' id="modal-other-target-gemini"' : ""}>
+            <span class="tier-label">${label}</span>
+            <div class="model-combo" id="modal-combo-gemini-${tier}">
+                <select aria-label="Gemini ${label}" onchange="onModalModelSelectChange(this, 'gemini', '${tier}')"></select>
+                <input type="text" placeholder="自定义模型名" oninput="onModalModelCustomInput(this, 'gemini', '${tier}')">
+            </div>
+            <button class="btn btn-outline tier-test-btn" id="tier-test-gemini-${tier}" onclick="testTierModel('gemini', '${tier}')">测试</button>
+        </div>`;
+    grid.insertAdjacentHTML("beforeend", `<details class="model-map-group model-map-disclosure" id="modal-gemini-native-models">
+        <summary class="gemini-disclosure-summary">
+            <span class="protocol-mark" aria-hidden="true">G</span>
+            <span class="gemini-disclosure-copy"><strong>Gemini 原生</strong><small>gemini-low / medium / high</small></span>
+            <span class="gemini-disclosure-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="model-map-disclosure-content">
+            ${row("high", "High")}${row("medium", "Medium")}${row("low", "Low")}
+            <div class="other-model-settings"><div class="other-model-title">其他模型</div>
+                <label class="other-model-mode"><span>处理方式</span>
+                    <select id="modal-other-mode-gemini" onchange="onOtherModelModeChange('gemini')">
+                        <option value="passthrough">保持请求模型</option><option value="override">统一使用指定模型</option>
+                    </select>
+                </label>${row("other", "目标")}
+            </div>
+            <div class="provider-draft-status"><span>原生测试接口</span><code>/v1beta/models/{model}:generateContent</code></div>
+        </div>
+    </details>`);
+}
+
 const imageProviderModelLists = new Map();
 
 function getComboId(prefix, type, tier) {
@@ -93,7 +135,7 @@ function getComboId(prefix, type, tier) {
 }
 
 function buildModelOptions(prefix, type, tier, currentValue, onlyFetched = false) {
-    const baseModels = type === "openai" ? OPENAI_MODELS : ANTHROPIC_MODELS;
+    const baseModels = { openai: OPENAI_MODELS, anthropic: ANTHROPIC_MODELS, gemini: GEMINI_MODELS }[type] || [];
     const fetched = fetchedProviderModels[type] || [];
     let models;
     if (onlyFetched) {
@@ -195,7 +237,7 @@ function onOtherModelModeChange(type) {
 }
 
 function renderModelMapForProvider(modelMap, prefix) {
-    [["openai", OPENAI_MODELS], ["anthropic", ANTHROPIC_MODELS]].forEach(([type]) => {
+    MODEL_PROTOCOLS.forEach(type => {
         ["low", "medium", "high"].forEach(tier => {
             const current = (modelMap[type] || {})[tier] || "";
             buildModelOptions(prefix, type, tier, current);
@@ -210,7 +252,7 @@ function renderModelMapForProvider(modelMap, prefix) {
 }
 
 function resetProviderModelMapForm() {
-    [["openai", OPENAI_MODELS], ["anthropic", ANTHROPIC_MODELS]].forEach(([type]) => {
+    MODEL_PROTOCOLS.forEach(type => {
         ["low", "medium", "high", "other"].forEach(tier => {
             const comboEl = document.getElementById(`modal-combo-${type}-${tier}`);
             if (comboEl) {
@@ -223,6 +265,8 @@ function resetProviderModelMapForm() {
         if (modeEl) modeEl.value = "passthrough";
         onOtherModelModeChange(type);
     });
+    const geminiNativeModels = document.getElementById("modal-gemini-native-models");
+    if (geminiNativeModels) geminiNativeModels.open = false;
 }
 
 function getModelProviderRequestData() {
@@ -321,12 +365,22 @@ function render() {
         }).join("");
     }
 
+    const geminiRouteExpanded = msgContainer.querySelector(".route-protocol--gemini")?.open ?? false;
     msgContainer.innerHTML = `
         <section class="route-protocol"><div class="route-protocol-title"><span class="protocol-mark">O</span><strong>OpenAI</strong><span>Chat / Responses</span></div><div class="route-slots">
         ${renderSlots(getActiveOpenaiConfigs(), "saveOpenaiSlotRetryAttempts", "saveOpenaiSlotTimeout") || '<div class="route-empty">尚未分配线路<span>在下方服务商卡片中指定 OpenAI 线路。</span></div>'}</div></section>
         <section class="route-protocol"><div class="route-protocol-title"><span class="protocol-mark">A</span><strong>Anthropic</strong><span>Messages</span></div><div class="route-slots">
         ${renderSlots(getActiveAnthropicConfigs(), "saveAnthropicSlotRetryAttempts", "saveAnthropicSlotTimeout") || '<div class="route-empty">尚未分配线路<span>在下方服务商卡片中指定 Claude 线路。</span></div>'}</div></section>
+        <details class="route-protocol route-protocol--gemini" id="gemini-route-group">
+        <summary class="route-protocol-title gemini-disclosure-summary">
+            <span class="protocol-mark" aria-hidden="true">G</span>
+            <span class="gemini-disclosure-copy"><strong>Gemini</strong><small>Generate / Stream</small></span>
+            <span class="gemini-disclosure-chevron" aria-hidden="true"></span>
+        </summary><div class="route-slots">
+        ${renderSlots(getActiveGeminiConfigs(), "saveGeminiSlotRetryAttempts", "saveGeminiSlotTimeout")}</div></details>
     `;
+    const geminiRouteGroup = msgContainer.querySelector(".route-protocol--gemini");
+    if (geminiRouteGroup) geminiRouteGroup.open = geminiRouteExpanded;
 
     const imageConfigs = getActiveImageConfigs();
     imageContainer.innerHTML = '<div class="route-protocol-title"><span class="protocol-mark">I</span><strong>Images</strong><span>Generation / Edit</span></div><div class="route-slots">' + (imageConfigs.map((cfg, idx) => {
@@ -418,6 +472,55 @@ function getAnthropicSlotConfig(slot) {
         configData.active_anthropic_providers.push({ provider_id: "", model: "" });
     }
     return configData.active_anthropic_providers[slot - 1];
+}
+
+function getActiveGeminiConfigs() {
+    const configs = Array.isArray(configData.active_gemini_providers)
+        ? configData.active_gemini_providers.slice(0, 2) : [];
+    while (configs.length < 2) configs.push({ provider_id: "", model: "" });
+    return configs;
+}
+
+function getGeminiSlotConfig(slot) {
+    configData.active_gemini_providers = getActiveGeminiConfigs();
+    return configData.active_gemini_providers[slot - 1];
+}
+
+async function activateGeminiProviderSlot(id, slot) {
+    const provider = configData.providers.find(p => p.id === id);
+    const configs = getActiveGeminiConfigs();
+    const target = slot - 1;
+    const current = configs.findIndex(cfg => cfg.provider_id === id);
+    if (current >= 0 && current !== target) {
+        [configs[target], configs[current]] = [configs[current], configs[target]];
+    } else if (current < 0) {
+        configs[target] = {
+            provider_id: id,
+            key_index: provider?.active_message_key_index ?? provider?.active_key_index ?? 0,
+            model: configs[target].model || "",
+            retry_attempts: configs[target].retry_attempts,
+            timeout_seconds: configs[target].timeout_seconds,
+        };
+    }
+    configData.active_gemini_providers = configs;
+    await saveConfig(configData);
+}
+
+async function selectGeminiKey(providerId, keyIndex, slot) {
+    const cfg = getGeminiSlotConfig(slot);
+    if (cfg.provider_id !== providerId) return;
+    cfg.key_index = keyIndex;
+    await saveConfig(configData);
+}
+
+async function saveGeminiSlotRetryAttempts(slot, attempts) {
+    getGeminiSlotConfig(slot).retry_attempts = Math.min(10, Math.max(1, parseInt(attempts, 10) || 3));
+    await saveConfig(configData);
+}
+
+async function saveGeminiSlotTimeout(slot, seconds) {
+    getGeminiSlotConfig(slot).timeout_seconds = Math.min(3600, Math.max(1, parseInt(seconds, 10) || 300));
+    await saveConfig(configData);
 }
 
 async function toggleMessageConcurrent() {
@@ -702,9 +805,10 @@ function renderProviderTags(provider) {
 }
 
 async function showProviderModelMapModal(providerId) {
+    ensureGeminiModelControls();
     editingModelMapProviderId = providerId;
     editingModelMapDraft = null;
-    fetchedProviderModels = { openai: [], anthropic: [] };
+    fetchedProviderModels = { openai: [], anthropic: [], gemini: [] };
     const provider = configData.providers.find(p => p.id === providerId);
     if (!provider) return;
     document.getElementById("providerModelMapModalTitle").textContent = `${provider.name} - 模型映射配置`;
@@ -724,6 +828,7 @@ async function showProviderModelMapModal(providerId) {
 }
 
 async function showDraftProviderModelMap() {
+    ensureGeminiModelControls();
     const baseUrl = document.getElementById("providerBaseUrl").value.trim();
     const apiKey = document.getElementById("providerApiKey").value.trim();
     if (!baseUrl || !apiKey) {
@@ -740,7 +845,7 @@ async function showDraftProviderModelMap() {
 
     editingModelMapProviderId = null;
     editingModelMapDraft = { baseUrl, apiKey };
-    fetchedProviderModels = { openai: [], anthropic: [] };
+    fetchedProviderModels = { openai: [], anthropic: [], gemini: [] };
     const name = document.getElementById("providerName").value.trim() || "未保存服务商";
     document.getElementById("providerModelMapModalTitle").textContent = `${name} - 模型映射配置（草稿）`;
     resetProviderModelMapForm();
@@ -771,6 +876,12 @@ async function saveProviderModelMap() {
             high: getModelValue("modal", "openai", "high"),
             other: getOtherModelRule("openai"),
         },
+        gemini: {
+            low: getModelValue("modal", "gemini", "low"),
+            medium: getModelValue("modal", "gemini", "medium"),
+            high: getModelValue("modal", "gemini", "high"),
+            other: getOtherModelRule("gemini"),
+        },
         anthropic: {
             low: getModelValue("modal", "anthropic", "low"),
             medium: getModelValue("modal", "anthropic", "medium"),
@@ -778,9 +889,9 @@ async function saveProviderModelMap() {
             other: getOtherModelRule("anthropic"),
         },
     };
-    for (const type of ["openai", "anthropic"]) {
+    for (const type of MODEL_PROTOCOLS) {
         if (newMap[type].other.mode === "override" && !newMap[type].other.model) {
-            showToast(`${type === "openai" ? "OpenAI" : "Anthropic"} 选择统一使用指定模型时，必须填写目标模型`, "error");
+            showToast(`${{openai: "OpenAI", anthropic: "Anthropic", gemini: "Gemini"}[type]} 选择统一使用指定模型时，必须填写目标模型`, "error");
             return;
         }
     }
@@ -857,16 +968,17 @@ async function doFetchProviderModels() {
     const data = await resp.json();
     fetchedProviderModels.openai = data.openai_models || [];
     fetchedProviderModels.anthropic = data.anthropic_models || [];
+    fetchedProviderModels.gemini = data.gemini_models || [];
 
-    ["openai", "anthropic"].forEach(type => {
+    MODEL_PROTOCOLS.forEach(type => {
         ["low", "medium", "high", "other"].forEach(tier => {
             const current = getModelValue("modal", type, tier);
             buildModelOptions("modal", type, tier, current, true);
         });
     });
 
-    const total = fetchedProviderModels.openai.length + fetchedProviderModels.anthropic.length;
-    showToast(`已获取 ${total} 个模型（OpenAI: ${fetchedProviderModels.openai.length}，Anthropic: ${fetchedProviderModels.anthropic.length}）`, "success");
+    const total = MODEL_PROTOCOLS.reduce((sum, type) => sum + fetchedProviderModels[type].length, 0);
+    showToast(`已获取 ${total} 个模型（OpenAI: ${fetchedProviderModels.openai.length}，Anthropic: ${fetchedProviderModels.anthropic.length}，Gemini: ${fetchedProviderModels.gemini.length}）`, "success");
 }
 
 async function fetchProviderModels() {
@@ -911,7 +1023,7 @@ async function requestModelTest(type, model) {
             ...getModelProviderRequestData(),
             model,
             api_type: type,
-            endpoint: type === "openai" ? getOpenaiTestEndpoint() : "/v1/messages",
+            endpoint: type === "gemini" ? `/v1beta/models/${encodeURIComponent(model.replace(/^models\//, ""))}:generateContent` : type === "openai" ? getOpenaiTestEndpoint() : "/v1/messages",
         }),
     });
     if (!resp.ok) {
@@ -950,6 +1062,7 @@ function collectBatchTestModels() {
     const groups = [
         { type: "openai", title: "OpenAI 兼容", endpoint: getOpenaiTestEndpoint() },
         { type: "anthropic", title: "Anthropic 兼容", endpoint: "/v1/messages" },
+        { type: "gemini", title: "Gemini 原生", endpoint: "/v1beta/models/{model}:generateContent" },
     ];
     return groups.map(group => {
         const seen = new Set();
@@ -1253,6 +1366,8 @@ function renderProviderCards() {
     const activeOpenaiIds = openaiConfigs.map(cfg => cfg.provider_id).filter(Boolean);
     const anthropicConfigs = getActiveAnthropicConfigs();
     const activeAnthropicIds = anthropicConfigs.map(cfg => cfg.provider_id).filter(Boolean);
+    const geminiConfigs = getActiveGeminiConfigs();
+    const activeGeminiIds = geminiConfigs.map(cfg => cfg.provider_id).filter(Boolean);
 
     const activeId = currentProviderTab === 'image' ? activeImageIds[0] : activeOpenaiIds[0];
 
@@ -1278,12 +1393,14 @@ function renderProviderCards() {
                     const oi = activeOpenaiIds.indexOf(id);
                     if (oi >= 0) return oi; // 0 or 1
                     const ai = activeAnthropicIds.indexOf(id);
-                    if (ai >= 0) return 2 + ai; // 2 or 3
-                    return 4;
+                    if (ai >= 0) return 2 + ai;
+                    const gi = activeGeminiIds.indexOf(id);
+                    if (gi >= 0) return 4 + gi;
+                    return 6;
                 };
                 const rankA = msgRank(a.id);
                 const rankB = msgRank(b.id);
-                if (rankA < 4 || rankB < 4) return rankA - rankB;
+                if (rankA < 6 || rankB < 6) return rankA - rankB;
             }
             if (a.id === activeId) return -1;
             if (b.id === activeId) return 1;
@@ -1304,9 +1421,10 @@ function renderProviderCards() {
     sorted.forEach(provider => {
         const isActiveOpenai = activeOpenaiIds.includes(provider.id);
         const isActiveAnthropic = activeAnthropicIds.includes(provider.id);
+        const isActiveGemini = activeGeminiIds.includes(provider.id);
         const isActiveImage = activeImageIds.includes(provider.id);
         const isActive = currentProviderTab === 'message'
-            ? (isActiveOpenai || isActiveAnthropic)
+            ? (isActiveOpenai || isActiveAnthropic || isActiveGemini)
             : isActiveImage;
         const card = document.createElement("div");
         card.className = "provider-card" + (isActive ? " active" : "");
@@ -1354,10 +1472,14 @@ function renderProviderCards() {
                 const anthropicSlots = anthropicConfigs
                     .map((cfg, slotIndex) => ({ cfg, slot: slotIndex + 1 }))
                     .filter(item => item.cfg.provider_id === provider.id);
-                activeKeyIndex = openaiSlots[0]?.cfg.key_index ?? anthropicSlots[0]?.cfg.key_index ?? provider.active_message_key_index ?? provider.active_key_index ?? 0;
+                const geminiSlots = geminiConfigs
+                    .map((cfg, slotIndex) => ({ cfg, slot: slotIndex + 1 }))
+                    .filter(item => item.cfg.provider_id === provider.id);
+                activeKeyIndex = openaiSlots[0]?.cfg.key_index ?? anthropicSlots[0]?.cfg.key_index ?? geminiSlots[0]?.cfg.key_index ?? provider.active_message_key_index ?? provider.active_key_index ?? 0;
                 const openaiClicks = openaiSlots.map(item => `selectOpenaiKey('${provider.id}', ${idx}, ${item.slot})`);
                 const anthropicClicks = anthropicSlots.map(item => `selectAnthropicKey('${provider.id}', ${idx}, ${item.slot})`);
-                keyClick = [...openaiClicks, ...anthropicClicks].join(";") || `selectKey('${provider.id}', ${idx})`;
+                const geminiClicks = geminiSlots.map(item => `selectGeminiKey('${provider.id}', ${idx}, ${item.slot})`);
+                keyClick = [...openaiClicks, ...anthropicClicks, ...geminiClicks].join(";") || `selectKey('${provider.id}', ${idx})`;
             } else {
                 const imageSlots = imageConfigs
                     .map((cfg, slotIndex) => ({ cfg, slot: slotIndex + 1 }))
@@ -1399,6 +1521,11 @@ function renderProviderCards() {
                             <button class="slot-button ${activeAnthropicIds.indexOf(provider.id) === 0 ? "active" : ""}" onclick="event.stopPropagation(); activateAnthropicProviderSlot('${provider.id}', 1)">1</button>
                             <button class="slot-button ${activeAnthropicIds.indexOf(provider.id) === 1 ? "active" : ""}" onclick="event.stopPropagation(); activateAnthropicProviderSlot('${provider.id}', 2)">2</button>
                         </div>
+                        <div class="slot-group">
+                            <span class="slot-group-name">Gemini</span>
+                            <button class="slot-button ${activeGeminiIds.indexOf(provider.id) === 0 ? "active" : ""}" onclick="event.stopPropagation(); activateGeminiProviderSlot('${provider.id}', 1)">1</button>
+                            <button class="slot-button ${activeGeminiIds.indexOf(provider.id) === 1 ? "active" : ""}" onclick="event.stopPropagation(); activateGeminiProviderSlot('${provider.id}', 2)">2</button>
+                        </div>
                     </div>
                 </div>
             `;
@@ -1422,6 +1549,7 @@ function renderProviderCards() {
             const badges = [];
             if (isActiveOpenai) badges.push(`OPEN-${activeOpenaiIds.indexOf(provider.id) + 1}`);
             if (isActiveAnthropic) badges.push(`CLAUDE-${activeAnthropicIds.indexOf(provider.id) + 1}`);
+            if (isActiveGemini) badges.push(`GEMINI-${activeGeminiIds.indexOf(provider.id) + 1}`);
             badgeText = badges.length > 0 ? `<span class="badge-dot"></span>${badges.join(" · ")}` : "未激活";
         } else {
             badgeText = isActiveImage ? `<span class="badge-dot"></span>生图-${activeImageIds.indexOf(provider.id) + 1}` : "未激活";
@@ -1619,6 +1747,7 @@ function removeProviderFromActiveConfig(id) {
     for (const key of [
         "active_openai_providers",
         "active_anthropic_providers",
+        "active_gemini_providers",
         "active_image_providers",
         "active_message_providers",
     ]) {
@@ -1656,7 +1785,7 @@ async function confirmProviderKeyImpact(providerId, message) {
         const response = await adminFetch(apiUrl("/access-keys"));
         if (!response.ok) throw new Error("无法检查专用 Key 引用，请稍后重试");
         const data = await response.json();
-        const references = data.items.filter(item => [...item.openai, ...item.anthropic].some(slot => slot.provider_id === providerId));
+        const references = data.items.filter(item => [...(item.openai || []), ...(item.anthropic || []), ...(item.gemini || [])].some(slot => slot.provider_id === providerId));
         const warning = references.length ? `\n\n以下专用 Key 仍引用此服务商：${references.map(item => item.name).join("、")}。操作后这些槽位将失效，请到“Key 配置”重新选择服务商。` : "";
         return confirm(message + warning);
     } catch (exc) {
@@ -1736,6 +1865,7 @@ document.querySelectorAll(".modal-overlay:not([data-static])").forEach(overlay =
 });
 
 function initProviderPage() {
+    ensureGeminiModelControls();
     const overview = document.getElementById('currentConfig');
     if (overview) overview.open = !window.matchMedia('(max-width: 760px)').matches;
     currentProviderTab = 'message';

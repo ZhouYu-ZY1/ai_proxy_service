@@ -132,6 +132,7 @@ python app.py
 - 健康检查：<http://127.0.0.1:8888/health>，正常返回 `{"status":"ok"}`。
 - OpenAI 兼容客户端的 Base URL：`http://127.0.0.1:8888/v1`。
 - Anthropic 兼容客户端的服务地址：`http://127.0.0.1:8888`；请求端点为 `/v1/messages`。
+- Gemini 原生客户端的服务地址：`http://127.0.0.1:8888`；默认版本为 `v1beta`，请求端点为 `/v1beta/models/{model}:generateContent`。
 
 首次启动会自动创建 SQLite 数据库，管理面板从空数据状态开始。
 
@@ -140,7 +141,7 @@ python app.py
 1. 使用 `PROXY_API_KEY` 登录管理面板。
 2. 在「服务商配置」中添加名称、Base URL 和上游 API Key。
 3. 检查该服务商的模型映射，也可发现上游模型并测试连通性。
-4. 在服务商卡片中为 OpenAI 或 Claude 分配线路 1；需要备用时，再设置线路 2。
+4. 在服务商卡片中为 OpenAI、Claude 或 Gemini 分配线路 1；需要备用时，再设置线路 2。
 5. 如需生图，切换到「图像生成」分配服务商与模型。
 6. 打开「在线聊天」，发送一次请求，再到「使用数据」查看结果。
 
@@ -150,8 +151,8 @@ python app.py
 
 ### 服务商与模型
 
-- OpenAI 和 Anthropic 各有最多两个消息槽位，可分别配置主要与备用服务商。
-- 对外提供 `openai-low`、`openai-medium`、`openai-high` 和 `claude-low`、`claude-medium`、`claude-high` 六个档位别名，实际模型以服务商映射为准。
+- OpenAI、Anthropic 和 Gemini 各有最多两个消息槽位，可分别配置主要与备用服务商。
+- 对外提供 `openai-low/medium/high`、`claude-low/medium/high` 和 `gemini-low/medium/high` 三组档位别名，实际模型以服务商映射为准。
 - 其他模型名可选择保持请求原值，或统一映射为指定模型；槽位也可直接固定目标模型。
 - 服务商支持多把上游 Key。开启轮换后，按该服务商的 Key 列表依次选用；关闭时使用配置选中的 Key。
 - 卡片支持标签筛选、名称 / 描述搜索和归档；选中的服务商置顶，其余按排序等级排列。
@@ -166,7 +167,7 @@ python app.py
 - 专用 Key 创建时可以手动填写，也可以自动生成；**创建后不可修改 Key 本身**，名称、启用状态、服务商和模型等配置仍可编辑。
 - 管理员可在 Key 配置列表中随时点击“复制 Key”，刷新页面或重启服务后仍可复制。列表默认只显示脱敏值，专用 Key 无权读取完整凭证。
 - 数据库保存认证哈希、脱敏值和加密后的 Key 原值；独立加密文件位于 `data/access_keys.key`，请与数据库一同备份且不要提交到 Git。升级前仅保存哈希的旧 Key，可点击卡片上的“补录原 Key”，填写原值并验证一致后开启复制；不能填入不同的 Key，也无需更换客户端配置。
-- 专用 Key 的 OpenAI / Anthropic 槽位分别配置，可跟随服务商模型或指定固定模型。
+- 专用 Key 的 OpenAI / Anthropic / Gemini 槽位分别配置，可跟随服务商模型或指定固定模型。旧版专用 Key 升级后默认没有 Gemini 路由，需要在管理面板明确配置。
 - **上游 Key 轮换始终以服务商配置为准**，使用专用 Key 时同样继承。
 - 某个协议未配置，或引用的服务商不可用时，专用 Key 会返回相应错误；不会回退到通用路由。
 - 专用 Key 不具备管理权限，也不能访问图像接口。
@@ -212,6 +213,38 @@ curl http://127.0.0.1:8888/v1/messages \
 
 流式请求将 `stream` 设为 `true`，使用 curl 时加上 `-N`。图像接口使用通用 Key，并在管理面板中预先分配图像服务商。
 
+### Gemini 原生 API
+
+在服务商卡片选择 Gemini 线路并配置模型映射。Google 官方上游 Base URL 可填写 `https://generativelanguage.googleapis.com` 或 `https://generativelanguage.googleapis.com/v1beta`；配置中指定的版本后缀优先，否则使用客户端请求的 API 版本。
+
+```bash
+curl http://127.0.0.1:8888/v1beta/models/gemini-high:generateContent \
+  -H "x-goog-api-key: YOUR_PROXY_OR_DEDICATED_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"systemInstruction":{"parts":[{"text":"请用中文回答。"}]},"contents":[{"role":"user","parts":[{"text":"你好"}]}],"generationConfig":{"maxOutputTokens":512}}'
+```
+
+流式操作位于 URL 中，正文无需添加 `stream` 字段：
+
+```bash
+curl -N 'http://127.0.0.1:8888/v1beta/models/gemini-high:streamGenerateContent?alt=sse' \
+  -H "x-goog-api-key: YOUR_PROXY_OR_DEDICATED_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"contents":[{"role":"user","parts":[{"text":"用三点介绍你自己。"}]}]}'
+```
+
+也支持查询参数 `key` 和 `Authorization: Bearer ...` 客户端鉴权。代理使用所选服务商的 Key 调用上游。SDK 可将 HTTP Base URL 设置为 `http://127.0.0.1:8888`、API version 设置为 `v1beta`，API Key 填代理访问 Key。
+
+图片输入在 `contents[].parts` 中使用原生结构：
+
+```json
+{"role":"user","parts":[{"text":"描述这张图片"},{"inlineData":{"mimeType":"image/png","data":"BASE64_IMAGE_DATA"}}]}
+```
+
+工具声明、调用和返回同样保持 Gemini 原生格式，例如声明 `tools: [{"functionDeclarations": [{"name": "weather", "description": "查询天气", "parameters": {"type": "OBJECT", "properties": {"city": {"type": "STRING"}}, "required": ["city"]}}]}]`，收到 `functionCall` 后将对应 `functionResponse` 放入后续 `contents[].parts`。客户端负责执行工具，代理保留工具参数、图片、签名和额外原生字段。
+
+支持 `/v1` 的生成及模型详情路径；模型列表使用 `/v1beta/models`，`/v1/models` 继续返回 OpenAI 格式。Gemini 请求转发到 Gemini 上游，不进行 OpenAI / Anthropic 格式转换。流式仅支持 SSE，省略 `alt` 时也采用 SSE。Token 统计优先读取 `usageMetadata`；缺少用量时的文本估算不等同于图片等多模态计费 Token。
+
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
 | `GET` | `/health` | 健康检查，无需认证 |
@@ -219,6 +252,10 @@ curl http://127.0.0.1:8888/v1/messages \
 | `POST` | `/v1/chat/completions` | OpenAI 兼容聊天 |
 | `POST` | `/v1/responses` | OpenAI 兼容 Responses |
 | `POST` | `/v1/messages` | Anthropic 兼容消息 |
+| `POST` | `/v1beta/models/{model}:generateContent` | Gemini 原生普通请求，也支持 `/v1` 版本 |
+| `POST` | `/v1beta/models/{model}:streamGenerateContent?alt=sse` | Gemini 原生 SSE，也支持 `/v1` 版本 |
+| `GET` | `/v1beta/models` | Gemini 原生模型列表，支持分页 |
+| `GET` | `/v1beta/models/{model}` | Gemini 原生模型详情，也支持 `/v1` 版本 |
 | `POST` | `/v1/images/generations` | 图像生成，仅通用 Key |
 | `POST` | `/v1/images/edits` | 图像编辑，仅通用 Key |
 | `GET` | `/v1/images/task/{task_id}` | 按任务 ID 读取当天的本地图像备份，仅通用 Key |

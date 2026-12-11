@@ -2,10 +2,18 @@
 import asyncio
 import json
 import time
+from urllib.parse import parse_qsl, urlencode
 
 from starlette.requests import Request
 
+from core.forward.gemini import is_gemini_path
 from desktop.payloads import display_messages, replay_body
+
+
+def without_query_key(query):
+    """Keep non-secret query parameters, including native SSE's alt=sse."""
+    return urlencode([(name, value) for name, value in parse_qsl(query, keep_blank_values=True)
+                      if name.lower() != 'key'])
 
 
 class LiveRequest:
@@ -34,7 +42,9 @@ class LiveRequest:
             return '原请求已结束，无法编辑重发。'
         if self.pending is not None:
             return '正在停止旧尝试并重发，请稍候。'
-        if self.record['path'] not in ('/v1/messages', '/v1/responses', '/v1/chat/completions'):
+        path = self.record['path']
+        native = path.startswith(('/v1beta/models/', '/v1/models/')) and is_gemini_path(path)
+        if path not in ('/v1/messages', '/v1/responses', '/v1/chat/completions') and not native:
             return '此协议不支持编辑重发。'
         if self.task is None or not self.record.get('rawBody'):
             return '请求尚未就绪、内容过大或协议不支持。'
@@ -147,4 +157,14 @@ class LiveRequest:
 
         headers = [(name, value) for name, value in scope['headers'] if name != b'content-length']
         headers.append((b'content-length', str(len(raw)).encode()))
-        return Request({**scope, 'headers': headers}, receive)
+        replacement_scope = {**scope, 'headers': headers}
+        if is_gemini_path(scope.get('path', '')):
+            query = scope.get('query_string', b'').decode('latin-1')
+            # The route authenticates again on replay. Move query-only credentials to a
+            # private transport header rather than retaining them in the replay URL.
+            if not any(name in (b'x-goog-api-key', b'authorization', b'x-api-key') for name, _ in headers):
+                key = next((value for name, value in parse_qsl(query) if name.lower() == 'key'), '')
+                if key:
+                    headers.append((b'x-goog-api-key', key.encode('utf-8')))
+            replacement_scope['query_string'] = without_query_key(query).encode('ascii')
+        return Request(replacement_scope, receive)

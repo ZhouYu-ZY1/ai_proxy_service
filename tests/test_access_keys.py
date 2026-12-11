@@ -594,7 +594,7 @@ class AccessKeyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(storage.load_config(), saved)
         self.assertEqual(storage.load_access_keys(), [])
         with closing(sqlite3.connect(storage.DATABASE_PATH)) as conn:
-            self.assertEqual(conn.execute("SELECT value FROM schema_metadata WHERE key = 'schema_version'").fetchone()[0], '5')
+            self.assertEqual(conn.execute("SELECT value FROM schema_metadata WHERE key = 'schema_version'").fetchone()[0], str(storage.SCHEMA_VERSION))
         statements = []
         original_connect = sqlite3.connect
         def connect(*args, **kwargs):

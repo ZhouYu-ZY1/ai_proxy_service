@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import threading
 
-from desktop.monitor import RequestMonitor, current_record, current_upstream, upstream_hooks
+from desktop.monitor import RequestMonitor, current_record, current_upstream, redact_credentials, safe_url, upstream_hooks
 
 
 class Output:
@@ -31,7 +31,7 @@ class EventLog(logging.Handler):
     def emit(self, entry):
         if getattr(entry, 'stream_progress', False):
             return  # Progress is updated on its existing request card.
-        message = entry.getMessage()
+        message = redact_credentials(entry.getMessage())
         record = current_record.get()
         if record and entry.levelno >= logging.WARNING:
             try:
@@ -46,7 +46,7 @@ class EventLog(logging.Handler):
                     break
         self.output({'type': 'log', 'data': {'time': datetime.fromtimestamp(entry.created).strftime('%H:%M:%S'),
                                            'level': 'WARN' if entry.levelname == 'WARNING' else entry.levelname,
-                                           'message': message + ('\n' + logging.Formatter().formatException(entry.exc_info) if entry.exc_info else '')}})
+                                           'message': message + ('\n' + redact_credentials(logging.Formatter().formatException(entry.exc_info)) if entry.exc_info else '')}})
 
 
 def select_attempt(record, attempt_id=None, base_url=None, model=None, provider_id=None, slot=None):
@@ -72,7 +72,7 @@ def install_observer_hooks():
     original_log = message._log_selected_provider
 
     def selected(mode, stream, config, payload):
-        select_attempt(current_record.get(), base_url=config.get('base_url'), model=payload.get('model'), provider_id=config.get('provider_id'), slot=config.get('slot'))
+        select_attempt(current_record.get(), base_url=safe_url(config.get('base_url') or ''), model=config.get('model') or payload.get('model'), provider_id=config.get('provider_id'), slot=config.get('slot'))
         original_log(mode, stream, config, payload)
     message._log_selected_provider = selected
 
@@ -80,7 +80,14 @@ def install_observer_hooks():
         async def run(request, payload, path, config, *args, **kwargs):
             token = current_upstream.set(config)
             try:
-                return await operation(request, payload, path, config, *args, **kwargs)
+                result = await operation(request, payload, path, config, *args, **kwargs)
+                response = getattr(result, 'response', None)
+                if (isinstance(result, message.NormalResult) and response is not None
+                        and response.status_code < 400 and not result.blocked):
+                    select_attempt(current_record.get(), response.request.extensions.get('desktop_attempt_id'),
+                                   base_url=safe_url(result.base_url), model=result.model,
+                                   provider_id=result.provider_id, slot=result.slot)
+                return result
             finally:
                 current_upstream.reset(token)
         return run

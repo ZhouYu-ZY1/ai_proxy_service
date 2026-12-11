@@ -2,6 +2,7 @@ import hmac
 import logging
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 import time
@@ -24,6 +25,7 @@ from core.config_manager import (
 )
 from core.usage_stats import get_usage_keys, get_usage_stability, get_usage_stats
 from core.forward.auth import verify_admin_api
+from core.forward.gemini import build_gemini_url
 from core.routes.access_keys import router as access_keys_router
 from core.forward.proxy_manager import (
     DEFAULT_URL_AUTH_HEADER,
@@ -289,7 +291,15 @@ async def reset_model_map(provider: str = None):
         reset_provider_model_map(provider)
         logger.info("提供商 %s 的模型映射已重置", provider)
         return JSONResponse(content=get_provider_model_map(provider))
+    from core import config
+
+    gemini_defaults = getattr(config, "GEMINI_MODEL_MAP", {
+        "gemini-low": "gemini-2.5-flash-lite",
+        "gemini-medium": "gemini-2.5-flash",
+        "gemini-high": "gemini-2.5-pro",
+    })
     default_map = {
+        "gemini": {tier: gemini_defaults.get(f"gemini-{tier}", "") for tier in ("low", "medium", "high")},
         "openai": {
             tier.replace("openai-", ""): model
             for tier, model in OPENAI_MODEL_MAP.items()
@@ -352,35 +362,64 @@ def _provider_credentials(
 
 
 async def _fetch_provider_models(base_url: str, api_key: str, provider_label: str) -> dict:
-    url = f"{base_url}/v1/models"
+    models = {"openai_models": [], "anthropic_models": [], "gemini_models": []}
+    failures = []
+    succeeded = False
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        try:
+            resp = await client.get(f"{base_url}/v1/models", headers={"Authorization": f"Bearer {api_key}"})
+            resp.raise_for_status()
+            data = resp.json()
+            for entry in data.get("data", []):
+                model_id = entry.get("id", "") if isinstance(entry, dict) else str(entry)
+                if model_id:
+                    kind = "anthropic_models" if "claude" in model_id.lower() else "openai_models"
+                    models[kind].append(model_id)
+            succeeded = True
+        except Exception as exc:
+            failures.append(exc)
 
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(url, headers={"Authorization": f"Bearer {api_key}"})
-        resp.raise_for_status()
-        data = resp.json()
-    except httpx.TimeoutException:
-        raise HTTPException(status_code=504, detail="请求服务商超时（15s）")
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(status_code=502, detail=f"服务商返回 {e.response.status_code}：{e.response.text[:300]}")
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"无法连接服务商：{e}")
+        try:
+            url = build_gemini_url(base_url, "/v1beta/models")
+            page_token = ""
+            seen_tokens = set()
+            native_models = set()
+            while True:
+                params = {"pageToken": page_token} if page_token else {}
+                resp = await client.get(url, headers={"x-goog-api-key": api_key}, params=params)
+                resp.raise_for_status()
+                data = resp.json()
+                for entry in data.get("models", []):
+                    if not isinstance(entry, dict) or "generateContent" not in (entry.get("supportedGenerationMethods") or []):
+                        continue
+                    name = str(entry.get("name") or "").removeprefix("models/")
+                    if name:
+                        native_models.add(name)
+                page_token = str(data.get("nextPageToken") or "")
+                if not page_token:
+                    break
+                if page_token in seen_tokens:
+                    raise ValueError("服务商重复返回模型分页标记")
+                seen_tokens.add(page_token)
+            models["gemini_models"] = sorted(native_models)
+            succeeded = True
+        except Exception as exc:
+            failures.append(exc)
 
-    openai_models, anthropic_models = [], []
-    for m in data.get("data", []):
-        model_id = m.get("id", "") if isinstance(m, dict) else str(m)
-        if not model_id:
-            continue
-        if "claude" in model_id.lower():
-            anthropic_models.append(model_id)
-        else:
-            openai_models.append(model_id)
+    if not succeeded:
+        timeout = next((exc for exc in failures if isinstance(exc, httpx.TimeoutException)), None)
+        status_error = next((exc for exc in failures if isinstance(exc, httpx.HTTPStatusError)), None)
+        if timeout and not status_error:
+            raise HTTPException(status_code=504, detail="请求服务商超时（15s）")
+        if status_error:
+            raise HTTPException(status_code=502, detail=f"服务商返回 {status_error.response.status_code}：{status_error.response.text[:300]}")
+        raise HTTPException(status_code=502, detail=f"无法连接服务商：{failures[0]}")
 
-    logger.info("服务商 %s 模型：openai=%d, anthropic=%d", provider_label, len(openai_models), len(anthropic_models))
-    return {
-        "openai_models": sorted(openai_models),
-        "anthropic_models": sorted(anthropic_models),
-    }
+    for kind in models:
+        models[kind] = sorted(set(models[kind]))
+    logger.info("服务商 %s 模型：openai=%d, anthropic=%d, gemini=%d", provider_label,
+                len(models["openai_models"]), len(models["anthropic_models"]), len(models["gemini_models"]))
+    return models
 
 
 @router.get("/api/provider-models")
@@ -406,6 +445,11 @@ OPENAI_TEST_ENDPOINTS = {"/v1/chat/completions", "/v1/responses"}
 
 
 def _model_test_payload(api_type: str, endpoint: str, model: str) -> dict:
+    if api_type == "gemini":
+        return {
+            "contents": [{"role": "user", "parts": [{"text": MODEL_TEST_PROMPT}]}],
+            "generationConfig": {"maxOutputTokens": 16},
+        }
     if api_type == "anthropic":
         return {
             "model": model,
@@ -422,6 +466,8 @@ def _model_test_payload(api_type: str, endpoint: str, model: str) -> dict:
 
 
 def _model_test_headers(api_type: str, api_key: str) -> dict:
+    if api_type == "gemini":
+        return {"content-type": "application/json", "x-goog-api-key": api_key}
     if api_type == "anthropic":
         return {
             "content-type": "application/json",
@@ -458,9 +504,14 @@ async def test_provider_model(request: Request):
 
     if not model:
         raise HTTPException(status_code=400, detail="model 不能为空")
-    if api_type not in ("openai", "anthropic"):
-        raise HTTPException(status_code=400, detail="api_type must be openai or anthropic")
-    if api_type == "anthropic":
+    if api_type not in ("openai", "anthropic", "gemini"):
+        raise HTTPException(status_code=400, detail="api_type must be openai, anthropic or gemini")
+    if api_type == "gemini":
+        model = model.removeprefix("models/")
+        if not model:
+            raise HTTPException(status_code=400, detail="model 不能为空")
+        endpoint = f"/v1beta/models/{quote(model, safe='-._~')}:generateContent"
+    elif api_type == "anthropic":
         endpoint = "/v1/messages"
     elif endpoint not in OPENAI_TEST_ENDPOINTS:
         endpoint = "/v1/chat/completions"
@@ -470,7 +521,7 @@ async def test_provider_model(request: Request):
         base_url=body.get("base_url", ""),
         api_key=body.get("api_key", ""),
     )
-    url = base_url + endpoint
+    url = build_gemini_url(base_url, endpoint) if api_type == "gemini" else base_url + endpoint
     payload = _model_test_payload(api_type, endpoint, model)
     headers = _model_test_headers(api_type, api_key)
 
@@ -480,7 +531,7 @@ async def test_provider_model(request: Request):
         async with httpx.AsyncClient(timeout=MODEL_TEST_TIMEOUT) as client:
             resp = await client.post(url, json=payload, headers=headers)
             # 部分推理模型不接受 max_tokens，改用 max_completion_tokens 重试一次。
-            if resp.status_code >= 400 and "max_tokens" in resp.text and "max_completion_tokens" in resp.text:
+            if api_type == "openai" and resp.status_code >= 400 and "max_tokens" in resp.text and "max_completion_tokens" in resp.text:
                 retry_payload = {k: v for k, v in payload.items() if k != "max_tokens"}
                 retry_payload["max_completion_tokens"] = 16
                 resp = await client.post(url, json=retry_payload, headers=headers)

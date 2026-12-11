@@ -13,9 +13,10 @@ from cryptography.fernet import InvalidToken
 from core import storage
 from core.access_key_secrets import decrypt_access_key, encrypt_access_key
 from core.config import REQUEST_TIMEOUT
-from core.config_manager import _build_provider_configs, get_provider_by_id, get_provider_model_map, load_config_data
+from core.config_manager import MODEL_MAP_TYPES, _build_provider_configs, get_provider_by_id, get_provider_model_map, load_config_data
 
-PROTOCOLS = ("openai", "anthropic")
+PROTOCOLS = MODEL_MAP_TYPES
+MODEL_PREFIXES = {"openai": "openai", "anthropic": "claude", "gemini": "gemini"}
 
 
 def hash_key(key: str) -> str:
@@ -99,17 +100,18 @@ def _validate_slots(raw, protocol: str, data: dict, existing: list) -> list[dict
 
 def public_access_key(item: dict, data: dict | None = None) -> dict:
     result = {field: item[field] for field in (
-        "id", "name", "enabled", "masked_key", "openai", "anthropic", "created_at", "updated_at",
+        "id", "name", "enabled", "masked_key", "created_at", "updated_at",
     )}
+    result.update({protocol: item.get(protocol, []) for protocol in PROTOCOLS})
     result["can_copy"] = bool(item.get("encrypted_key"))
     if data is None:
         data = load_config_data()
     result["invalid_providers"] = list(dict.fromkeys(
-        slot["provider_id"] for protocol in PROTOCOLS for slot in item[protocol]
+        slot["provider_id"] for protocol in PROTOCOLS for slot in item.get(protocol, [])
         if not get_provider_by_id(slot["provider_id"], data)
     ))
     result["invalid_provider_keys"] = list(dict.fromkeys(
-        slot["provider_id"] for protocol in PROTOCOLS for slot in item[protocol]
+        slot["provider_id"] for protocol in PROTOCOLS for slot in item.get(protocol, [])
         if slot.get("provider_key_id") and not find_provider_key(
             get_provider_by_id(slot["provider_id"], data), slot["provider_key_id"],
         )
@@ -181,7 +183,7 @@ def write_access_key(payload, general_key: str, key_id: str | None = None) -> di
 
 
 def resolve_provider_configs(access_key: dict, protocol: str) -> list[dict]:
-    slots = access_key[protocol]
+    slots = access_key.get(protocol, []) if protocol in PROTOCOLS else []
     if not slots:
         raise HTTPException(status_code=403, detail="此 Key 未配置该协议")
     data = load_config_data()
@@ -208,17 +210,20 @@ def resolve_provider_configs(access_key: dict, protocol: str) -> list[dict]:
     return configs
 
 
-def models_for_access_key(access_key: dict) -> list[dict]:
+def models_for_access_key(access_key: dict, protocol: str | None = None) -> list[dict]:
+    """Return model records; the default preserves the existing /v1/models view."""
     models = []
-    for protocol, prefix in (("openai", "openai"), ("anthropic", "claude")):
-        if not access_key[protocol]:
+    protocols = (protocol,) if protocol is not None else ("openai", "anthropic")
+    for api_type in protocols:
+        if api_type not in PROTOCOLS or not access_key.get(api_type):
             continue
+        prefix = MODEL_PREFIXES[api_type]
         models.extend(f"{prefix}-{tier}" for tier in ("low", "medium", "high"))
-        for slot in access_key[protocol]:
+        for slot in access_key[api_type]:
             if slot["model_mode"] == "fixed":
                 models.append(slot["model"])
             elif get_provider_by_id(slot["provider_id"]):
-                section = get_provider_model_map(slot["provider_id"])[protocol]
+                section = get_provider_model_map(slot["provider_id"])[api_type]
                 models.extend(section.get(tier) for tier in ("low", "medium", "high"))
                 if section["other"]["mode"] == "override":
                     models.append(section["other"]["model"])

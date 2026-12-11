@@ -22,12 +22,14 @@ from core.forward.http_client import (
     _retry_delay_seconds,
     _set_audit_token_counts,
     _with_stream_usage,
+    _wait_stream_cleanup,
     StreamIdleTimeout,
     get_http_client,
     stream_generator,
 )
 from core.token_counter import resolve_response_token_counts
 from core.usage_stats import record_usage
+from core.forward.gemini import has_gemini_output, is_gemini_path, resolve_gemini_path, is_gemini_terminal
 from core.forward.proxy_manager import ProxyRoute
 from core.forward.stream_collect import collect_stream_as_json
 
@@ -63,6 +65,15 @@ class StreamResult:
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _stream_error_response(result: StreamResult) -> Response:
+    if isinstance(result.response, Response):
+        return result.response
+    if result.response is not None:
+        return Response(content=result.response.content, status_code=result.status,
+                        media_type=result.response.headers.get("content-type", "application/json"))
+    return Response(status_code=result.status or 502, content=b'{"error":{"message":"Stream open failed"}}', media_type="application/json")
+
+
 def _contains_blocked_keyword(text: str) -> str | None:
     for kw in BLOCKED_KEYWORDS:
         if kw and kw in text:
@@ -95,13 +106,28 @@ def _log_selected_provider(mode: str, stream: bool, config: dict, payload: dict)
     logger.info(
         "最终返回消息服务商：模式=%s，流式=%s，Slot=%s，服务商=%s，Base URL=%s，模型=%s",
         mode, stream, config.get("slot"), config.get("provider_id"),
-        config.get("base_url"), payload.get("model"),
+        config.get("base_url"), _slot_model(payload, config),
     )
 
 
 def _slot_timeout(config: dict) -> httpx.Timeout:
     """Return the per-message-slot timeout used for one upstream attempt."""
     return httpx.Timeout(config.get("timeout_seconds", REQUEST_TIMEOUT))
+
+
+def _transport_api_type(path: str, config: dict, api_type: str | None = None) -> str:
+    return "gemini" if api_type == "gemini" or is_gemini_path(config.get("request_path") or path) else (api_type or "openai")
+
+
+def _slot_path(path: str, config: dict, api_type: str | None = None) -> str:
+    selected = config.get("request_path") or path
+    if _transport_api_type(path, config, api_type) == "gemini":
+        return resolve_gemini_path(selected, config.get("model") or "")
+    return selected
+
+
+def _slot_model(payload: dict, config: dict) -> str:
+    return str(config.get("model") or payload.get("model") or "")
 
 
 # ---------------------------------------------------------------------------
@@ -116,8 +142,10 @@ async def _message_single_normal(
     api_key = provider_key_rotation.select(
         request, config.get("provider"), config["api_key"], pinned=config.get("key_pinned", False),
     )
+    api_type = _transport_api_type(path, config)
+    path = _slot_path(path, config)
     target_url = _build_target_url(base_url, path, route)
-    headers = _build_forward_headers(request, api_key, route=route)
+    headers = _build_forward_headers(request, api_key, route=route, api_type=api_type)
     retry_attempts = config.get("retry_attempts", RETRY_ATTEMPTS)
     timeout = _slot_timeout(config)
     logger.info(
@@ -186,9 +214,11 @@ async def _message_single_normal(
             invalid_reason = _invalid_body_reason(response)
             if not invalid_reason:
                 _, output_tokens, _ = resolve_response_token_counts(
-                    response.text, "anthropic",
+                    response.text, api_type,
                 )
-                if output_tokens == 0:
+                terminal = api_type == "gemini" and is_gemini_terminal(response.json())
+                native_output = api_type == "gemini" and has_gemini_output(response.json())
+                if output_tokens == 0 and not terminal and not native_output:
                     invalid_reason = "output=0"
             if invalid_reason:
                 logger.warning(
@@ -202,7 +232,7 @@ async def _message_single_normal(
                 return NormalResult(
                     response=response, blocked=True,
                     slot=config.get("slot", 0), provider_id=config.get("provider_id", ""),
-                    base_url=base_url, model=payload.get("model", ""),
+                    base_url=base_url, model=_slot_model(payload, config),
                 )
 
             blocked = _contains_blocked_keyword(response.text[:2000])
@@ -217,14 +247,14 @@ async def _message_single_normal(
                 return NormalResult(
                     response=response, blocked=True,
                     slot=config.get("slot", 0), provider_id=config.get("provider_id", ""),
-                    base_url=base_url, model=payload.get("model", ""),
+                    base_url=base_url, model=_slot_model(payload, config),
                 )
         break
 
     return NormalResult(
         response=last_response, blocked=False,
         slot=config.get("slot", 0), provider_id=config.get("provider_id", ""),
-        base_url=base_url, model=payload.get("model", ""),
+        base_url=base_url, model=_slot_model(payload, config),
     )
 
 
@@ -242,6 +272,8 @@ async def _message_single_normal_result(request, payload, path, config):
 async def _message_single_stream_open(
     request: Request, payload: dict, path: str, config: dict, route: ProxyRoute | None = None,
 ) -> StreamResult:
+    api_type = _transport_api_type(path, config)
+    path = _slot_path(path, config)
     payload = _with_stream_usage(payload, path)
     route = route or getattr(request.state, "proxy_route", None)
     base_url = config["base_url"]
@@ -249,7 +281,7 @@ async def _message_single_stream_open(
         request, config.get("provider"), config["api_key"], pinned=config.get("key_pinned", False),
     )
     target_url = _build_target_url(base_url, path, route)
-    headers = _build_forward_headers(request, api_key, is_stream=True, route=route)
+    headers = _build_forward_headers(request, api_key, is_stream=True, route=route, api_type=api_type)
     retry_attempts = config.get("retry_attempts", RETRY_ATTEMPTS)
     timeout = _slot_timeout(config)
     logger.info(
@@ -258,7 +290,7 @@ async def _message_single_stream_open(
         config.get("timeout_seconds", REQUEST_TIMEOUT),
     )
 
-    default = StreamResult(None, None, 0, config.get("slot", 0), config.get("provider_id", ""), base_url, payload.get("model", ""))
+    default = StreamResult(None, None, 0, config.get("slot", 0), config.get("provider_id", ""), base_url, _slot_model(payload, config))
     last_error_response = None
 
     for attempt in range(1, retry_attempts + 1):
@@ -315,11 +347,11 @@ async def _message_single_stream_open(
             if attempt < max_attempts:
                 await asyncio.sleep(_retry_delay_seconds(attempt))
                 continue
-            return StreamResult(None, None, upstream_status, config.get("slot", 0), config.get("provider_id", ""), base_url, payload.get("model", ""))
+            return StreamResult(None, last_error_response, upstream_status, config.get("slot", 0), config.get("provider_id", ""), base_url, _slot_model(payload, config))
 
         try:
             first_chunks, stream_iter, has_output = await _prefetch_stream_until_output(
-                response, request, "anthropic",
+                response, request, api_type,
             )
         except asyncio.CancelledError:
             await upstream_cm.__aexit__(None, None, None)
@@ -385,11 +417,11 @@ async def _message_single_stream_open(
                 content='{"error":{"status":503,"message":"响应命中屏蔽词"}}'.encode("utf-8"),
                 status_code=503, media_type="application/json",
             )
-            return StreamResult(None, None, 503, config.get("slot", 0), config.get("provider_id", ""), base_url, payload.get("model", ""))
+            return StreamResult(None, last_error_response, 503, config.get("slot", 0), config.get("provider_id", ""), base_url, _slot_model(payload, config))
 
         response._prefetched_chunks = first_chunks
         response._stream_iter = stream_iter
-        return StreamResult(upstream_cm, response, upstream_status, config.get("slot", 0), config.get("provider_id", ""), base_url, payload.get("model", ""))
+        return StreamResult(upstream_cm, response, upstream_status, config.get("slot", 0), config.get("provider_id", ""), base_url, _slot_model(payload, config))
 
     return default
 
@@ -504,7 +536,13 @@ async def _strategy_concurrent_stream(request, payloads, path, configs, *, api_t
     completed = False
     try:
         for coro in asyncio.as_completed(tasks):
-            sr = await coro
+            try:
+                sr = await coro
+            except Exception as exc:
+                # A failed slot must not cancel other providers still racing.
+                # CancelledError remains outside this handler and reaches cleanup.
+                errors.append(exc)
+                continue
             if sr.upstream_cm is not None and winner_cm is None:
                 winner_cm = sr.upstream_cm
                 winner_resp = sr.response
@@ -512,7 +550,7 @@ async def _strategy_concurrent_stream(request, payloads, path, configs, *, api_t
                 winner_config = {"slot": sr.slot, "provider_id": sr.provider_id, "base_url": sr.base_url}
                 winner_payload = {"model": sr.model}
             elif sr.upstream_cm is None:
-                errors.append(Response(status_code=sr.status, content=b"", media_type="application/json") if sr.status else HTTPException(status_code=502, detail="Stream open failed"))
+                errors.append(_stream_error_response(sr))
             if winner_cm is not None:
                 break
         completed = True
@@ -536,28 +574,31 @@ async def _strategy_concurrent_stream(request, payloads, path, configs, *, api_t
 
         cleanup = asyncio.create_task(close_streams())
         try:
-            await asyncio.shield(cleanup)
+            await _wait_stream_cleanup(cleanup)
         except asyncio.CancelledError:
             # A winner still belongs to this strategy until cleanup finishes and it returns.
             completed = False
-            await cleanup
             # Cleanup may already have skipped the winner before cancellation was delivered.
             if winner_cm is not None and id(winner_cm) not in closed:
-                await winner_cm.__aexit__(None, None, None)
+                await _wait_stream_cleanup(asyncio.create_task(winner_cm.__aexit__(None, None, None)))
             raise
 
     auto_switch = is_message_auto_switch_enabled()
     if winner_cm is None and auto_switch and len(configs) > 2:
         logger.warning("消息流式 Slot1/Slot2 并发均失败，切换到 Slot3 备用")
-        sr = await _message_single_stream_open(request, payloads[2], path, configs[2])
-        if sr.upstream_cm is not None:
+        try:
+            sr = await _message_single_stream_open(request, payloads[2], path, configs[2])
+        except Exception as exc:
+            errors.append(exc)
+            sr = None
+        if sr is not None and sr.upstream_cm is not None:
             winner_cm = sr.upstream_cm
             winner_resp = sr.response
             winner_status = sr.status
             winner_config = {"slot": sr.slot, "provider_id": sr.provider_id, "base_url": sr.base_url}
             winner_payload = {"model": sr.model}
-        else:
-            errors.append(Response(status_code=sr.status, content=b"", media_type="application/json") if sr.status else HTTPException(status_code=502, detail="Stream backup failed"))
+        elif sr is not None:
+            errors.append(_stream_error_response(sr))
 
     if winner_cm is not None:
         request.state.audit_model = str((winner_payload or {}).get("model") or "unknown")
@@ -567,7 +608,8 @@ async def _strategy_concurrent_stream(request, payloads, path, configs, *, api_t
         )
         return stream_generator(winner_cm, winner_resp, winner_status, request=request, api_type=api_type, input_tokens=input_tokens)
 
-    last = errors[-1] if errors else HTTPException(status_code=502, detail="All message providers failed")
+    last = next((error for error in reversed(errors) if isinstance(error, Response)),
+                errors[-1] if errors else HTTPException(status_code=502, detail="All message providers failed"))
     if isinstance(last, Response):
         return last
     if isinstance(last, HTTPException):
@@ -596,7 +638,7 @@ async def _strategy_sequential_stream(request, payloads, path, configs, *, api_t
         if auto_switch and i < len(configs) - 1:
             logger.warning("消息流式 slot %s 返回 %s，切换至备用", config.get("slot"), sr.status)
             continue
-        return Response(status_code=sr.status, content=b'{"error":{"message":"Stream open failed"}}', media_type="application/json")
+        return _stream_error_response(sr)
     raise HTTPException(status_code=502, detail="All message providers failed")
 
 
@@ -620,7 +662,8 @@ async def _record_normal_usage(request: Request, response, *, api_type: str = "o
 
 async def forward_message_normal(request: Request, payloads: list[dict], path: str, configs: list[dict], *, api_type: str = "openai", input_tokens: int = 0):
     request.state.audit_upstream_stream = False
-    request.state.audit_model = str((payloads[0] if payloads else {}).get("model") or "unknown")
+    api_type = _transport_api_type(path, configs[0] if configs else {}, api_type)
+    request.state.audit_model = _slot_model(payloads[0] if payloads else {}, configs[0] if configs else {}) or "unknown"
     concurrent = is_message_concurrent_enabled()
     if len(configs) >= 2:
         configs = configs[:3]
@@ -628,7 +671,9 @@ async def forward_message_normal(request: Request, payloads: list[dict], path: s
             response = await _strategy_concurrent_normal(request, payloads, path, configs)
         else:
             response = await _strategy_sequential_normal(request, payloads, path, configs)
-        response_content = response.content
+        response_content = getattr(response, "content", None)
+        if response_content is None:
+            response_content = response.body
         if api_type == "anthropic" and response.status_code < 400:
             response_content = deduplicate_anthropic_tool_uses(response_content)
             response = Response(content=response_content, status_code=response.status_code, media_type=response.headers.get("content-type", "application/json"))
@@ -655,6 +700,7 @@ async def forward_message_normal(request: Request, payloads: list[dict], path: s
 
 async def forward_message_stream_as_normal(request: Request, payloads: list[dict], path: str, configs: list[dict], *, api_type: str = "openai", input_tokens: int = 0):
     """Use the established streaming upstream path, then return a merged JSON response."""
+    api_type = _transport_api_type(path, configs[0] if configs else {}, api_type)
     request.state.audit_upstream_stream = True
     auto_switch = is_message_auto_switch_enabled()
     configs = configs[:3]
@@ -663,6 +709,10 @@ async def forward_message_stream_as_normal(request: Request, payloads: list[dict
         try:
             sr = await _message_single_stream_open(request, payloads[i], path, config)
             if sr.upstream_cm is None:
+                if sr.response is not None:
+                    if auto_switch and i < len(configs) - 1:
+                        continue
+                    return _stream_error_response(sr)
                 last_error = HTTPException(status_code=sr.status or 502, detail="Stream open failed")
             else:
                 merged = await collect_stream_as_json(
@@ -697,7 +747,8 @@ async def forward_message_stream_as_normal(request: Request, payloads: list[dict
 
 async def forward_message_stream(request: Request, payloads: list[dict], path: str, configs: list[dict], *, api_type: str = "openai", input_tokens: int = 0):
     request.state.audit_upstream_stream = True
-    request.state.audit_model = str((payloads[0] if payloads else {}).get("model") or "unknown")
+    api_type = _transport_api_type(path, configs[0] if configs else {}, api_type)
+    request.state.audit_model = _slot_model(payloads[0] if payloads else {}, configs[0] if configs else {}) or "unknown"
     concurrent = is_message_concurrent_enabled()
     if len(configs) >= 2:
         configs = configs[:3]
@@ -709,4 +760,4 @@ async def forward_message_stream(request: Request, payloads: list[dict], path: s
     if sr.upstream_cm is not None:
         request.state.audit_model = sr.model or "unknown"
         return stream_generator(sr.upstream_cm, sr.response, sr.status, request=request, api_type=api_type, input_tokens=input_tokens)
-    return Response(status_code=sr.status, content=b'{"error":{"message":"Stream open failed"}}', media_type="application/json")
+    return _stream_error_response(sr)

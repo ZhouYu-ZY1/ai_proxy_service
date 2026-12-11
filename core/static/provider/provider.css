@@ -10,7 +10,7 @@
 .route-protocol {min-width: 0;}
 .route-protocol-title {display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; min-height: 23px;}
 .route-protocol-title strong {font-size: 12px; font-weight: 600;}
-.route-protocol-title > span:last-child {font: 9px var(--font-mono); color: var(--text-muted); margin-left: auto;}
+.route-protocol-title > span:last-child:not(.gemini-disclosure-chevron) {font: 9px var(--font-mono); color: var(--text-muted); margin-left: auto;}
 .protocol-mark {width: 23px; height: 23px; display: grid; place-items: center; border: 1px solid var(--border-color); border-radius: 6px; font: 600 11px var(--font-mono); background: var(--bg-tertiary); color: var(--text-secondary);}
 .route-slots {display: grid; gap: 9px;}
 .current-image-slot {padding: 12px 13px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-tertiary); min-width: 0;}
@@ -1258,6 +1258,53 @@
 .current-image-slot .retry-label, .current-image-slot .retry-unit {font-size: 9px;}
 .current-image-slot .retry-input {width: 42px; font-size: 10px;}
 .model-map-group-title {color: var(--text-primary);}
+.model-map-disclosure.model-map-group {
+    display: block;
+    align-self: start;
+    min-width: 0;
+    padding: 0;
+    overflow: hidden;
+}
+
+.gemini-disclosure-summary {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) 24px;
+    align-items: center;
+    gap: 12px;
+    min-height: 70px;
+    padding: 14px 16px;
+    border-radius: 11px;
+    cursor: pointer;
+    list-style: none;
+    transition: background-color var(--transition-fast);
+}
+
+.gemini-disclosure-summary::-webkit-details-marker {display: none;}
+.gemini-disclosure-summary::marker {content: "";}
+.gemini-disclosure-summary:hover {background: var(--accent-soft);}
+.gemini-disclosure-summary:focus-visible {outline-offset: -3px;}
+.gemini-disclosure-summary .protocol-mark {width: 28px; height: 28px; background: var(--bg-secondary); color: var(--accent-primary);}
+.gemini-disclosure-copy {display: flex; flex-direction: column; gap: 3px; min-width: 0;}
+.gemini-disclosure-copy strong {font-size: 14px; font-weight: 600; color: var(--text-primary); line-height: 1.4;}
+.gemini-disclosure-copy small {font: 11px/1.5 var(--font-mono); color: var(--text-muted); overflow-wrap: anywhere;}
+.gemini-disclosure-chevron {display: grid; place-items: center; width: 24px; height: 24px; color: var(--text-secondary);}
+.gemini-disclosure-chevron::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: rotate(-45deg);
+    transition: transform var(--transition-fast);
+}
+
+details[open] > .gemini-disclosure-summary .gemini-disclosure-chevron::before {transform: rotate(45deg);}
+.model-map-disclosure-content {display: flex; flex-direction: column; gap: 16px; padding: 16px; border-top: 1px solid var(--border-color);}
+.model-map-disclosure-content .provider-draft-status {display: flex; flex-direction: column; gap: 2px; font-size: 11px; line-height: 1.8; overflow-wrap: anywhere;}
+
+@media (prefers-reduced-motion: reduce) {
+    .gemini-disclosure-summary, .gemini-disclosure-chevron::before {transition: none;}
+}
 @media (max-width: 1200px) {.provider-list {grid-template-columns: repeat(2, minmax(0, 1fr));} .current-config-grid {grid-template-columns: 1fr;} .current-divider {display: none;} .current-col + .current-col {border-top: 1px solid var(--border-color); padding-top: 18px;} #curImageProviders .route-slots {grid-template-columns: 1fr 1fr;}}
 @media (max-width: 760px) {
     .current-config {padding: 18px;}
@@ -1292,6 +1339,14 @@
 .route-overview-chevron {font-size: 16px; transform: rotate(-90deg); transition: transform var(--transition-fast);}
 .current-config[open] .route-overview-chevron {transform: rotate(0);}
 .current-config[open] .route-overview-heading {padding-bottom: 20px;}
+.route-protocol--gemini {grid-column: 1 / -1; align-self: start; border: 1px solid var(--border-color); border-radius: 11px; background: var(--bg-tertiary);}
+.route-protocol--gemini > .route-protocol-title {display: grid; margin: 0;}
+.route-protocol--gemini > .route-slots {grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 12px; border-top: 1px solid var(--border-color);}
+@media (max-width: 480px) {
+    .gemini-disclosure-summary {padding: 12px; gap: 10px;}
+    .model-map-disclosure-content {padding: 14px; gap: 14px;}
+    .route-protocol--gemini > .route-slots {grid-template-columns: minmax(0, 1fr);}
+}
 .current-image-slot {padding: 11px 13px;}
 .current-image-slot .route-url {display: none;}
 .route-tuning {margin-top: 9px;}

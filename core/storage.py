@@ -20,7 +20,7 @@ DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 DATABASE_PATH = DATA_DIR / "ai_proxy.db"
 CONFIG_JSON_PATH = DATA_DIR / "config_data.json"
 USAGE_JSON_PATH = DATA_DIR / "usage_stats.json"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _LOCK = threading.RLock()
 
@@ -76,6 +76,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             encrypted_key TEXT NOT NULL DEFAULT '',
             openai_json TEXT NOT NULL DEFAULT '[]',
             anthropic_json TEXT NOT NULL DEFAULT '[]',
+            gemini_json TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -146,13 +147,15 @@ def _create_schema(connection: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_request_audit_model_created_at ON request_audit(model, created_at);
         """
     )
+    key_column_defaults = {"encrypted_key": "''", "gemini_json": "'[]'"}
     key_columns = {row["name"] for row in connection.execute("PRAGMA table_info(access_keys)")}
-    if "encrypted_key" not in key_columns:
+    if key_column_defaults.keys() - key_columns:
         connection.execute("BEGIN IMMEDIATE")
         try:
             key_columns = {row["name"] for row in connection.execute("PRAGMA table_info(access_keys)")}
-            if "encrypted_key" not in key_columns:
-                connection.execute("ALTER TABLE access_keys ADD COLUMN encrypted_key TEXT NOT NULL DEFAULT ''")
+            for name, default in key_column_defaults.items():
+                if name not in key_columns:
+                    connection.execute(f"ALTER TABLE access_keys ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}")
             connection.execute("COMMIT")
         except Exception:
             connection.execute("ROLLBACK")
@@ -258,7 +261,7 @@ def save_config(data: dict) -> None:
 def _access_key_row(row: sqlite3.Row) -> dict:
     item = dict(row)
     item["enabled"] = bool(item["enabled"])
-    for protocol in ("openai", "anthropic"):
+    for protocol in ("openai", "anthropic", "gemini"):
         item[protocol] = _json_load(item.pop(f"{protocol}_json"), [])
     return item
 
@@ -283,19 +286,19 @@ def save_access_key(item: dict, *, create: bool = False) -> bool:
     initialize_storage()
     values = (
         item["name"], int(item["enabled"]), item["key_hash"], item["masked_key"], item.get("encrypted_key", ""),
-        _json_dump(item["openai"]), _json_dump(item["anthropic"]), item["updated_at"],
+        _json_dump(item["openai"]), _json_dump(item["anthropic"]), _json_dump(item.get("gemini", [])), item["updated_at"],
     )
     with _LOCK, _connection() as connection:
         if create:
             connection.execute(
                 """INSERT INTO access_keys(name, enabled, key_hash, masked_key, encrypted_key, openai_json,
-                   anthropic_json, updated_at, id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   anthropic_json, gemini_json, updated_at, id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (*values, item["id"], item["created_at"]),
             )
             return True
         cursor = connection.execute(
             """UPDATE access_keys SET name=?, enabled=?, key_hash=?, masked_key=?, encrypted_key=?, openai_json=?,
-               anthropic_json=?, updated_at=? WHERE id=?""", (*values, item["id"]),
+               anthropic_json=?, gemini_json=?, updated_at=? WHERE id=?""", (*values, item["id"]),
         )
         return cursor.rowcount == 1
 
@@ -366,6 +369,7 @@ def _load_config(connection: sqlite3.Connection) -> dict:
 _SLOT_CONFIG_KEYS = {
     "openai": "active_openai_providers",
     "anthropic": "active_anthropic_providers",
+    "gemini": "active_gemini_providers",
     "image": "active_image_providers",
     "message_legacy": "active_message_providers",
 }
